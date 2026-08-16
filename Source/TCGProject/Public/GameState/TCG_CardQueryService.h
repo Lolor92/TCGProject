@@ -22,6 +22,11 @@ public:
 	static bool DoesPlayerHaveAnyCardOnBoard(const ATCG_GameState* GameState, int32 PlayerIndex);
 	static int32 GetCardsUnderneathCount(const ATCG_GameState* GameState, const FGuid& CardInstanceId);
 	static int32 GetFinalAttack(const ATCG_GameState* GameState, const FGuid& CardInstanceId);
+	static int32 GetCurrentDefense(const ATCG_GameState* GameState, const FGuid& CardInstanceId);
+	static bool DoesCardMatchKindFilter(
+		const ATCG_GameState* GameState,
+		const FTCGCardInstance& Card,
+		const FTCGEffectTargetFilter& Filter);
 
 	static bool FindStackIdInZone(const ATCG_GameState* GameState, FName ZoneId, FGuid& OutStackId);
 	static void GetCardsInStack(const ATCG_GameState* GameState, const FGuid& StackId, TArray<FTCGCardInstance>& OutCards);

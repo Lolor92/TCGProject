@@ -1,11 +1,10 @@
 #include "GameState/TCG_GameState.h"
-#include "TimerManager.h"
 
 namespace
 {
 	const FName DebugCard_TidesCalling = "Debug_Water_TidesCalling";
-	const FName DebugCard_DreampoolMirechant = "Dreampool_Mirechant";
-	const FName DebugCard_Draw2Return1 = "Debug_Water_Draw2Return1";
+	const FName DebugCard_DreampoolMirechant = "Mirechant";
+	const FName DebugCard_Draw2Return1 = "Shadewell";
 
 	FTCGCardEffectRef MakeTidesCallingFromDeckToGraveyardEffect()
 	{
@@ -153,30 +152,38 @@ namespace
 	{
 		const FTCGCardInstance* Card = GameState ? GameState->FindCardInstance(CardInstanceId) : nullptr;
 		if (!Card) return 0;
-		return Card->BaseAttack + Card->AttackModifier + GameState->GetCardsUnderneathCount(CardInstanceId) + GetContinuousAttackBonusForStack(GameState, *Card);
+		return Card->BaseAttack + Card->AttackModifier + GetContinuousAttackBonusForStack(GameState, *Card);
 	}
 
-	void StartQueuedOnPlayChain(ATCG_GameState* GameState, const FGuid& SourceCardInstanceId)
-	{
-		if (!GameState) return;
-		const FTCGCardInstance* SourceCard = GameState->FindCardInstance(SourceCardInstanceId);
-		if (!SourceCard || SourceCard->Location != ETCGCardLocation::Board) return;
-		UE_LOG(LogTemp, Warning, TEXT("TCG Effect: Starting queued OnPlay chain Source=%s"), *SourceCard->CardDefinitionId.ToString());
-		TArray<FTCGEffectChainEntry> Chain;
-		GameState->BuildStackOnPlayEffectChain(SourceCardInstanceId, Chain);
-		if (Chain.Num() <= 0 && IsTidesCallingCard(SourceCard)) GameState->AddCardEffectRefToChain(Chain, SourceCardInstanceId, SourceCardInstanceId, MakeTidesCallingOnPlayEffect());
-		GameState->ResolveEffectChain(Chain);
-	}
-
-	void QueueOnPlayChainAfterCurrentChain(ATCG_GameState* GameState, const FGuid& SourceCardInstanceId)
+	void QueueOnPlayChainAfterCurrentChain(
+		ATCG_GameState* GameState,
+		const FGuid& SourceCardInstanceId,
+		ETCGCardLocation PreviousLocation)
 	{
 		if (!GameState || !SourceCardInstanceId.IsValid()) return;
 		const FTCGCardInstance* SourceCard = GameState->FindCardInstance(SourceCardInstanceId);
-		UE_LOG(LogTemp, Warning, TEXT("TCG Effect: Queued OnPlay chain after current chain Source=%s"), SourceCard ? *SourceCard->CardDefinitionId.ToString() : TEXT("None"));
-		GameState->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(GameState, [GameState, SourceCardInstanceId]()
+		if (!SourceCard || SourceCard->Location != ETCGCardLocation::Board) return;
+
+		TArray<FTCGEffectChainEntry> OnPlayChain;
+		GameState->BuildStackOnPlayEffectChain(SourceCardInstanceId, OnPlayChain);
+		if (OnPlayChain.Num() <= 0 && IsTidesCallingCard(SourceCard))
 		{
-			StartQueuedOnPlayChain(GameState, SourceCardInstanceId);
-		}));
+			GameState->AddCardEffectRefToChain(
+				OnPlayChain,
+				SourceCardInstanceId,
+				SourceCardInstanceId,
+				MakeTidesCallingOnPlayEffect());
+		}
+		GameState->AppendUnitPlayedResponsesToEventChain(
+			SourceCardInstanceId,
+			OnPlayChain);
+		if (PreviousLocation == ETCGCardLocation::Graveyard)
+		{
+			GameState->AppendCardPlayedFromGraveyardTriggersToEventChain(
+				SourceCardInstanceId,
+				OnPlayChain);
+		}
+		GameState->QueueEffectChainAfterCurrentResolution(OnPlayChain);
 	}
 }
 
@@ -191,10 +198,13 @@ int32 ATCG_GameState::CountCardsInLocationByElement(int32 PlayerIndex, ETCGCardL
 	return Count;
 }
 
-bool ATCG_GameState::MoveCardToBottomOfDeck(const FGuid& CardInstanceId)
+bool ATCG_GameState::MoveCardToBottomOfDeck(
+	const FGuid& CardInstanceId,
+	const ETCGCardMoveReason MoveReason)
 {
 	FTCGCardInstance* CardToMove = FindCardInstance(CardInstanceId);
 	if (!CardToMove || !IsValidPlayerIndex(CardToMove->OwnerPlayerIndex)) return false;
+	const FTCGCardInstance BeforeSnapshot = *CardToMove;
 	const int32 PlayerIndex = CardToMove->OwnerPlayerIndex;
 	for (FTCGCardInstance& Card : MatchCards)
 	{
@@ -205,6 +215,19 @@ bool ATCG_GameState::MoveCardToBottomOfDeck(const FGuid& CardInstanceId)
 	CardToMove->ZoneId = NAME_None;
 	CardToMove->StackId.Invalidate();
 	CardToMove->StackIndex = INDEX_NONE;
+	CardToMove->BurnStacks.Reset();
+	CardToMove->BurnTickSerial = 0;
+	CardToMove->LastBurnTickDamage = 0;
+	CardToMove->BurnRemainingTurns = 0;
+	CardToMove->BurnDamagePerTick = 0;
+	CardToMove->BurnAppliedPlacementStepIndex = INDEX_NONE;
+	NotifyCardMovementPresentation(
+		BeforeSnapshot,
+		*CardToMove,
+		MoveReason,
+		MoveReason == ETCGCardMoveReason::Mulligan
+			? ETCGCardTravelStyle::Return
+			: ETCGCardTravelStyle::Recover);
 	return true;
 }
 
@@ -216,9 +239,24 @@ bool ATCG_GameState::AttachSourceCardUnderWaterUnit(const FGuid& SourceCardInsta
 	if (SourceCard->Location != ETCGCardLocation::Graveyard) return false;
 	if (TargetCard->Location != ETCGCardLocation::Board || !TargetCard->StackId.IsValid()) return false;
 	if (SourceCard->OwnerPlayerIndex != TargetCard->OwnerPlayerIndex) return false;
+	const FTCGCardInstance* CurrentTargetTop = FindTopCardInStack(TargetCard->StackId);
+	if (!CurrentTargetTop || CurrentTargetTop->CardInstanceId != TargetCardInstanceId)
+	{
+		// A recorded Unit target is an exact identity. If a higher chain link
+		// covered it, that card is now Essence and must not redirect the attach
+		// to the replacement Unit occupying the same stack.
+		return false;
+	}
 
 	const FGuid TargetStackId = TargetCard->StackId;
 	const FName TargetZoneId = TargetCard->ZoneId;
+	const FTCGCardInstance BeforeSnapshot = *SourceCard;
+	SourceCard->BurnStacks.Reset();
+	SourceCard->BurnTickSerial = 0;
+	SourceCard->LastBurnTickDamage = 0;
+	SourceCard->BurnRemainingTurns = 0;
+	SourceCard->BurnDamagePerTick = 0;
+	SourceCard->BurnAppliedPlacementStepIndex = INDEX_NONE;
 	for (FTCGCardInstance& Card : MatchCards)
 	{
 		if (Card.Location == ETCGCardLocation::Board && Card.StackId == TargetStackId) Card.StackIndex += 1;
@@ -229,6 +267,11 @@ bool ATCG_GameState::AttachSourceCardUnderWaterUnit(const FGuid& SourceCardInsta
 	SourceCard->ZoneId = TargetZoneId;
 	SourceCard->StackId = TargetStackId;
 	SourceCard->StackIndex = 0;
+	NotifyCardMovementPresentation(
+		BeforeSnapshot,
+		*SourceCard,
+		ETCGCardMoveReason::CardEffect,
+		ETCGCardTravelStyle::Attach);
 
 	UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Attached source as material Source=%s Target=%s Zone=%s"), *SourceCard->CardDefinitionId.ToString(), *TargetCard->CardDefinitionId.ToString(), *TargetZoneId.ToString());
 	return true;
@@ -238,17 +281,51 @@ bool ATCG_GameState::PlaySourceCardToEmptyZone(const FGuid& SourceCardInstanceId
 {
 	FTCGCardInstance* SourceCard = FindCardInstance(SourceCardInstanceId);
 	if (!SourceCard || !IsValidPlayerIndex(SourceCard->OwnerPlayerIndex) || ZoneId.IsNone()) return false;
+	const ETCGCardLocation PreviousLocation = SourceCard->Location;
 	if (!IsFieldZoneForPlayer(ZoneId, SourceCard->OwnerPlayerIndex)) return false;
 	FGuid ExistingStackId;
 	if (FindStackIdInZone(ZoneId, ExistingStackId)) return false;
-	const bool bPlayed = PlaceCardAsNewStack(SourceCardInstanceId, ZoneId);
-	if (bPlayed)
+
+	// This explicit card-effect play primitive follows the universal play rule:
+	// any printed Cost may enter an empty zone as a new Unit.
+	const FTCGCardInstance BeforeSnapshot = *SourceCard;
+	if (BeforeSnapshot.Location != ETCGCardLocation::Board)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Source played to empty zone Player=%d Zone=%s"), SourceCard->OwnerPlayerIndex, *ZoneId.ToString());
-		ExecuteCardTrigger(SourceCardInstanceId, ETCGEffectTrigger::OnBecomingTopCard);
-		QueueOnPlayChainAfterCurrentChain(this, SourceCardInstanceId);
+		// Runtime Unit state belongs to one stay on the field. A card played back
+		// from any off-field location starts as a fresh active Unit, while a
+		// Board-to-Board relocation keeps the Unit's existing state intact.
+		SourceCard->CurrentDefense = FMath::Max(
+			0,
+			SourceCard->BaseDefense + SourceCard->DefenseModifier);
+		SourceCard->BurnStacks.Reset();
+		SourceCard->BurnTickSerial = 0;
+		SourceCard->LastBurnTickDamage = 0;
+		SourceCard->BurnRemainingTurns = 0;
+		SourceCard->BurnDamagePerTick = 0;
+		SourceCard->BurnAppliedPlacementStepIndex = INDEX_NONE;
+		SourceCard->GrantedBurnAdjacentAlliesOnDeathTurns = 0;
+		SourceCard->bCursed = false;
+		SourceCard->bWasCursedWhenDestroyed = false;
+		SourceCard->GrantedDeathwatchAttackBonus = 0;
+		SourceCard->GrantedDeathwatchDefenseBonus = 0;
 	}
-	return bPlayed;
+	SourceCard->Location = ETCGCardLocation::Board;
+	SourceCard->LocationIndex = INDEX_NONE;
+	SourceCard->ZoneId = ZoneId;
+	SourceCard->StackId = FGuid::NewGuid();
+	SourceCard->StackIndex = 0;
+	RefreshContinuousCursedUnitBonuses();
+	SourceCard->EnteredFieldActionTurnSerial = ActionTurnSerial;
+	SourceCard->bGrantedCanAttackTurnPlayed = false;
+	NotifyCardMovementPresentation(
+		BeforeSnapshot,
+		*SourceCard,
+		ETCGCardMoveReason::CardEffect);
+
+	UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Source played to empty zone Player=%d Zone=%s"), SourceCard->OwnerPlayerIndex, *ZoneId.ToString());
+	ExecuteCardTrigger(SourceCardInstanceId, ETCGEffectTrigger::OnBecomingTopCard);
+	QueueOnPlayChainAfterCurrentChain(this, SourceCardInstanceId, PreviousLocation);
+	return true;
 }
 
 bool ATCG_GameState::PlaySourceCardToFirstEmptyZone(const FGuid& SourceCardInstanceId)
@@ -267,45 +344,20 @@ bool ATCG_GameState::PlaySourceCardToFirstEmptyZone(const FGuid& SourceCardInsta
 
 bool ATCG_GameState::SendTopDeckCardToGraveyard(int32 PlayerIndex)
 {
-	if (!IsValidPlayerIndex(PlayerIndex)) return false;
-	FTCGCardInstance* TopDeckCard = nullptr;
-	for (FTCGCardInstance& Card : MatchCards)
-	{
-		if (Card.OwnerPlayerIndex != PlayerIndex || Card.Location != ETCGCardLocation::Deck) continue;
-		if (!TopDeckCard || Card.LocationIndex > TopDeckCard->LocationIndex) TopDeckCard = &Card;
-	}
-	if (!TopDeckCard) return false;
-	const FGuid SentCardId = TopDeckCard->CardInstanceId;
-	const FName SentCardDefinitionId = TopDeckCard->CardDefinitionId;
-	const bool bMoved = MoveCardToLocation(SentCardId, ETCGCardLocation::Graveyard);
-	if (!bMoved) return false;
-	UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Sent top deck card to graveyard Player=%d Card=%s"), PlayerIndex, *SentCardDefinitionId.ToString());
+	return SendTopDeckCardsToGraveyard(PlayerIndex, 1) == 1;
+}
 
-	const FTCGCardInstance* SentCard = FindCardInstance(SentCardId);
-	if (SentCard)
+int32 ATCG_GameState::CountCardsOnFieldByElementAllPlayers(ETCGCardElement Element) const
+{
+	int32 Count = 0;
+	for (const FTCGCardInstance& Card : MatchCards)
 	{
-		TArray<FTCGEffectChainEntry> Chain;
-		TArray<FTCGCardEffectRef> EffectRefs;
-		GetPrintedEffectRefsForCard(*SentCard, EffectRefs);
-		for (const FTCGCardEffectRef& EffectRef : EffectRefs)
+		if (Card.Location == ETCGCardLocation::Board && Card.Element == Element)
 		{
-			if (DoesCardEffectMatchTrigger(EffectRef, ETCGEffectTrigger::OnSentToGraveyard)
-				|| DoesCardEffectMatchTrigger(EffectRef, ETCGEffectTrigger::OnSentFromDeckToGraveyard))
-			{
-				AddCardEffectRefToChain(Chain, SentCardId, SentCardId, EffectRef);
-			}
+			Count++;
 		}
-		if (Chain.Num() <= 0 && IsTidesCallingCard(SentCard)) AddCardEffectRefToChain(Chain, SentCardId, SentCardId, MakeTidesCallingFromDeckToGraveyardEffect());
-		if (Chain.Num() <= 0 && IsMirechantCard(SentCard)) AddCardEffectRefToChain(Chain, SentCardId, SentCardId, MakeMirechantFromDeckToGraveyardEffect());
-		if (Chain.Num() <= 0 && IsDraw2Return1Card(SentCard)) AddCardEffectRefToChain(Chain, SentCardId, SentCardId, MakeDraw2Return1FromDeckToGraveyardEffect());
-		for (FTCGEffectChainEntry& Entry : Chain)
-		{
-			Entry.bRequiresSourceOnBoard = false;
-			Entry.bRequiresTargetOnBoard = false;
-		}
-		ResolveEffectChain(Chain);
 	}
-	return true;
+	return Count;
 }
 
 bool ATCG_GameState::MoveFirstGraveyardCardToBottomDeck(int32 PlayerIndex)

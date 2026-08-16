@@ -2,7 +2,7 @@
 
 namespace
 {
-	const FName DebugCard_AttackMillAttach = "Debug_Water_AttackMillAttach";
+	const FName DebugCard_AttackMillAttach = "Lanternmaw";
 
 	FTCGCardEffectRef MakeAttackMillAttachEffect()
 	{

@@ -13,6 +13,7 @@ class TCGPROJECT_API UTCG_DebugScenarioRunner : public UObject
 
 public:
 	static void CreateDebugTestCards(ATCG_GameState* GameState);
-	static void SetupDebugMatch(ATCG_GameState* GameState);
+	/** Seeds each player's legal 30-card Main Deck and three-card Extra Deck. */
+	static bool SetupDebugMatch(ATCG_GameState* GameState);
 	static void RunDebugTurnFlow(ATCG_GameState* GameState);
 };

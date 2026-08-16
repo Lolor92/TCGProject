@@ -14,18 +14,31 @@ bool ATCG_GameState::MoveGraveyardCardsToHandAndTopDeck(const FGuid& ToHandCardI
 	return bMovedToHand && bMovedToDeck;
 }
 
-bool ATCG_GameState::RemoveMaterialFromUnit(const FGuid& TargetCardInstanceId, const FGuid& MaterialCardInstanceId)
+bool ATCG_GameState::RemoveMaterialFromUnit(
+	const FGuid& TargetCardInstanceId,
+	const FGuid& MaterialCardInstanceId,
+	ETCGCardMoveReason MoveReason)
 {
 	FTCGCardInstance* TargetCard = FindCardInstance(TargetCardInstanceId);
 	FTCGCardInstance* MaterialCard = FindCardInstance(MaterialCardInstanceId);
 	if (!TargetCard || !MaterialCard) return false;
 	if (TargetCard->Location != ETCGCardLocation::Board || MaterialCard->Location != ETCGCardLocation::Board) return false;
 	if (!TargetCard->StackId.IsValid() || TargetCard->StackId != MaterialCard->StackId) return false;
+	const FTCGCardInstance* CurrentTopCard = FindTopCardInStack(TargetCard->StackId);
+	if (!CurrentTopCard || CurrentTopCard->CardInstanceId != TargetCardInstanceId)
+	{
+		// The pending choice records one exact Unit. If another chain link covers it,
+		// that identity is now Essence; do not detach from the replacement Unit.
+		return false;
+	}
 	if (MaterialCard->StackIndex >= TargetCard->StackIndex) return false;
 
 	const FGuid StackId = TargetCard->StackId;
 	const int32 RemovedStackIndex = MaterialCard->StackIndex;
-	if (!MoveCardToLocation(MaterialCardInstanceId, ETCGCardLocation::Graveyard)) return false;
+	if (!MoveCardToLocation(
+		MaterialCardInstanceId,
+		ETCGCardLocation::Graveyard,
+		MoveReason)) return false;
 
 	for (FTCGCardInstance& Card : MatchCards)
 	{
@@ -42,21 +55,25 @@ bool ATCG_GameState::BeginPendingGraveyardCardsToHandAndTopDeckChoice(int32 Play
 {
 	if (!IsValidPlayerIndex(PlayerIndex) || PendingGraveyardCardsToHandAndTopDeckChoice.bIsPending) return false;
 
-	const int32 OwnerPlayerIndex = TargetFilter.OwnerMode == ETCGEffectTargetMode::Opponent ? 1 - PlayerIndex : PlayerIndex;
-
 	PendingGraveyardCardsToHandAndTopDeckChoice.Reset();
 	PendingGraveyardCardsToHandAndTopDeckChoice.bIsPending = true;
 	PendingGraveyardCardsToHandAndTopDeckChoice.PlayerIndex = PlayerIndex;
 	PendingGraveyardCardsToHandAndTopDeckChoice.SourceCardInstanceId = ChainEntry.SourceCardInstanceId;
 	PendingGraveyardCardsToHandAndTopDeckChoice.ChainIndex = ChainEntry.ChainIndex;
+	PendingGraveyardCardsToHandAndTopDeckChoice.TargetFilter = TargetFilter;
+	PendingGraveyardCardsToHandAndTopDeckChoice.TargetFilter.RequiredLocation = ETCGCardLocation::Graveyard;
+	PendingGraveyardCardsToHandAndTopDeckChoice.TargetFilter.bRequireTopCard = false;
 
 	for (const FTCGCardInstance& Card : MatchCards)
 	{
-		if (Card.OwnerPlayerIndex != OwnerPlayerIndex) continue;
-		if (Card.Location != ETCGCardLocation::Graveyard) continue;
-		if (TargetFilter.bRequireElement && Card.Element != TargetFilter.RequiredElement) continue;
-		if (TargetFilter.bExcludeSourceCard && Card.CardInstanceId == ChainEntry.SourceCardInstanceId) continue;
-		PendingGraveyardCardsToHandAndTopDeckChoice.EligibleCardInstanceIds.Add(Card.CardInstanceId);
+		if (IsCardEligibleForEffectTarget(
+			Card,
+			PendingGraveyardCardsToHandAndTopDeckChoice.TargetFilter,
+			PlayerIndex,
+			ChainEntry.SourceCardInstanceId))
+		{
+			PendingGraveyardCardsToHandAndTopDeckChoice.EligibleCardInstanceIds.Add(Card.CardInstanceId);
+		}
 	}
 
 	if (PendingGraveyardCardsToHandAndTopDeckChoice.EligibleCardInstanceIds.Num() < 2)
@@ -76,11 +93,44 @@ bool ATCG_GameState::SubmitPendingGraveyardCardsToHandAndTopDeckChoice(int32 Pla
 	if (!PendingGraveyardCardsToHandAndTopDeckChoice.EligibleCardInstanceIds.Contains(ChosenToHandCardInstanceId)) return false;
 	if (!PendingGraveyardCardsToHandAndTopDeckChoice.EligibleCardInstanceIds.Contains(ChosenToDeckCardInstanceId)) return false;
 
+	const FTCGCardInstance* ToHandCard = FindCardInstance(ChosenToHandCardInstanceId);
+	const FTCGCardInstance* ToDeckCard = FindCardInstance(ChosenToDeckCardInstanceId);
+	const bool bChoicesStillLegal = ToHandCard
+		&& ToDeckCard
+		&& IsCardEligibleForEffectTarget(
+			*ToHandCard,
+			PendingGraveyardCardsToHandAndTopDeckChoice.TargetFilter,
+			PlayerIndex,
+			PendingGraveyardCardsToHandAndTopDeckChoice.SourceCardInstanceId)
+		&& IsCardEligibleForEffectTarget(
+			*ToDeckCard,
+			PendingGraveyardCardsToHandAndTopDeckChoice.TargetFilter,
+			PlayerIndex,
+			PendingGraveyardCardsToHandAndTopDeckChoice.SourceCardInstanceId);
+	if (!bChoicesStillLegal)
+	{
+		UE_LOG(LogTemp, Warning,
+			TEXT("TCG Effect: Pending graveyard hand/topdeck choice fizzled Player=%d Reason=ChosenCardNoLongerEligible"),
+			PlayerIndex);
+		ClearPendingGraveyardCardsToHandAndTopDeckChoice();
+		ResumeSuspendedEffectResolution(false);
+		return false;
+	}
+
 	const bool bMoved = MoveGraveyardCardsToHandAndTopDeck(ChosenToHandCardInstanceId, ChosenToDeckCardInstanceId);
-	if (!bMoved) return false;
+	if (!bMoved)
+	{
+		UE_LOG(LogTemp, Warning,
+			TEXT("TCG Effect: Pending graveyard hand/topdeck choice fizzled Player=%d Reason=ChosenCardNoLongerAvailable"),
+			PlayerIndex);
+		ClearPendingGraveyardCardsToHandAndTopDeckChoice();
+		ResumeSuspendedEffectResolution(false);
+		return false;
+	}
 
 	UE_LOG(LogTemp, Warning, TEXT("TCG Effect: Pending graveyard hand/topdeck choice submitted Player=%d"), PlayerIndex);
 	ClearPendingGraveyardCardsToHandAndTopDeckChoice();
+	ResumeSuspendedEffectResolution(true);
 	return true;
 }
 
@@ -88,12 +138,21 @@ bool ATCG_GameState::HasPendingGraveyardCardsToHandAndTopDeckChoice() const { re
 void ATCG_GameState::GetPendingGraveyardCardsToHandAndTopDeckOptions(TArray<FGuid>& OutCardInstanceIds) const { OutCardInstanceIds = PendingGraveyardCardsToHandAndTopDeckChoice.EligibleCardInstanceIds; }
 void ATCG_GameState::ClearPendingGraveyardCardsToHandAndTopDeckChoice() { PendingGraveyardCardsToHandAndTopDeckChoice.Reset(); }
 
-bool ATCG_GameState::BeginPendingRemoveMaterialChoice(int32 PlayerIndex, const FGuid& TargetCardInstanceId, const FTCGEffectChainEntry& ChainEntry)
+bool ATCG_GameState::BeginPendingRemoveMaterialChoice(
+	int32 PlayerIndex,
+	const FGuid& TargetCardInstanceId,
+	const FTCGEffectChainEntry& ChainEntry,
+	ETCGCardMoveReason MoveReason)
 {
 	if (!IsValidPlayerIndex(PlayerIndex) || PendingRemoveMaterialChoice.bIsPending) return false;
 
 	const FTCGCardInstance* TargetCard = FindCardInstance(TargetCardInstanceId);
 	if (!TargetCard || TargetCard->Location != ETCGCardLocation::Board || !TargetCard->StackId.IsValid()) return false;
+	const FTCGCardInstance* CurrentTopCard = FindTopCardInStack(TargetCard->StackId);
+	if (!CurrentTopCard || CurrentTopCard->CardInstanceId != TargetCardInstanceId)
+	{
+		return false;
+	}
 
 	PendingRemoveMaterialChoice.Reset();
 	PendingRemoveMaterialChoice.bIsPending = true;
@@ -101,6 +160,7 @@ bool ATCG_GameState::BeginPendingRemoveMaterialChoice(int32 PlayerIndex, const F
 	PendingRemoveMaterialChoice.SourceCardInstanceId = ChainEntry.SourceCardInstanceId;
 	PendingRemoveMaterialChoice.TargetCardInstanceId = TargetCardInstanceId;
 	PendingRemoveMaterialChoice.ChainIndex = ChainEntry.ChainIndex;
+	PendingRemoveMaterialChoice.MoveReason = MoveReason;
 
 	for (const FTCGCardInstance& Card : MatchCards)
 	{
@@ -125,11 +185,23 @@ bool ATCG_GameState::SubmitPendingRemoveMaterialChoice(int32 PlayerIndex, const 
 	if (!PendingRemoveMaterialChoice.bIsPending || PendingRemoveMaterialChoice.PlayerIndex != PlayerIndex) return false;
 	if (!ChosenMaterialCardInstanceId.IsValid() || !PendingRemoveMaterialChoice.EligibleMaterialCardInstanceIds.Contains(ChosenMaterialCardInstanceId)) return false;
 
-	const bool bRemoved = RemoveMaterialFromUnit(PendingRemoveMaterialChoice.TargetCardInstanceId, ChosenMaterialCardInstanceId);
-	if (!bRemoved) return false;
+	const bool bRemoved = RemoveMaterialFromUnit(
+		PendingRemoveMaterialChoice.TargetCardInstanceId,
+		ChosenMaterialCardInstanceId,
+		PendingRemoveMaterialChoice.MoveReason);
+	if (!bRemoved)
+	{
+		UE_LOG(LogTemp, Warning,
+			TEXT("TCG Effect: Pending remove-material choice fizzled Player=%d Reason=MaterialOrTargetNoLongerValid"),
+			PlayerIndex);
+		ClearPendingRemoveMaterialChoice();
+		ResumeSuspendedEffectResolution(false);
+		return false;
+	}
 
 	UE_LOG(LogTemp, Warning, TEXT("TCG Effect: Pending remove material choice submitted Player=%d"), PlayerIndex);
 	ClearPendingRemoveMaterialChoice();
+	ResumeSuspendedEffectResolution(true);
 	return true;
 }
 

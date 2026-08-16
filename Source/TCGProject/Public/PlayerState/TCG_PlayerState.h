@@ -7,9 +7,8 @@
 /**
  * PlayerState exists on the server and all clients.
  * 
- * This should store player-owned match info.
- * Important: this game has no life points.
- * A player loses if they have no cards on their board after the battle phase.
+ * This should store player-owned match info. Public Ward totals live on the
+ * GameState so human and AI seats share one authoritative replicated rule state.
  */
 UCLASS()
 class TCGPROJECT_API ATCG_PlayerState : public APlayerState

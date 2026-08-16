@@ -101,6 +101,7 @@ bool ATCG_GameState::SubmitPendingSwapOpponentUnitZonesChoice(
 		bSwapped ? TEXT("true") : TEXT("false"));
 
 	ClearPendingSwapOpponentUnitZonesChoice();
+	ResumeSuspendedEffectResolution(bSwapped);
 
 	return bSwapped;
 }
@@ -159,6 +160,43 @@ bool ATCG_GameState::SwapTwoUnitStackZones(const FGuid& FirstTopCardInstanceId, 
 		return false;
 	}
 
+	TArray<FTCGCardInstance> FirstStackSnapshots;
+	TArray<FTCGCardInstance> SecondStackSnapshots;
+	for (const FTCGCardInstance& Card : MatchCards)
+	{
+		if (Card.Location != ETCGCardLocation::Board)
+		{
+			continue;
+		}
+
+		if (Card.StackId == FirstStackId)
+		{
+			FirstStackSnapshots.Add(Card);
+		}
+		else if (Card.StackId == SecondStackId)
+		{
+			SecondStackSnapshots.Add(Card);
+		}
+	}
+
+	auto SortTopFirst = [](TArray<FTCGCardInstance>& StackSnapshots)
+	{
+		StackSnapshots.Sort([](const FTCGCardInstance& Left, const FTCGCardInstance& Right)
+		{
+			return Left.StackIndex > Right.StackIndex;
+		});
+	};
+	SortTopFirst(FirstStackSnapshots);
+	SortTopFirst(SecondStackSnapshots);
+
+	if (FirstStackSnapshots.IsEmpty()
+		|| SecondStackSnapshots.IsEmpty()
+		|| FirstStackSnapshots[0].CardInstanceId != FirstTopCardInstanceId
+		|| SecondStackSnapshots[0].CardInstanceId != SecondTopCardInstanceId)
+	{
+		return false;
+	}
+
 	for (FTCGCardInstance& Card : MatchCards)
 	{
 		if (Card.Location != ETCGCardLocation::Board) continue;
@@ -173,10 +211,38 @@ bool ATCG_GameState::SwapTwoUnitStackZones(const FGuid& FirstTopCardInstanceId, 
 		}
 	}
 
+	// Emit every member so replicated material actors cannot snap to the opposite
+	// zone while only the top cards travel. Interleave equal stack depths to read as
+	// one coherent exchange: both Units first, then their materials layer-by-layer.
+	const int32 MaxStackDepth = FMath::Max(FirstStackSnapshots.Num(), SecondStackSnapshots.Num());
+	for (int32 Depth = 0; Depth < MaxStackDepth; ++Depth)
+	{
+		auto PresentStackMember = [this](const TArray<FTCGCardInstance>& StackSnapshots, const int32 MemberIndex)
+		{
+			if (!StackSnapshots.IsValidIndex(MemberIndex))
+			{
+				return;
+			}
+
+			const FTCGCardInstance& BeforeSnapshot = StackSnapshots[MemberIndex];
+			if (const FTCGCardInstance* AfterSnapshot = FindCardInstance(BeforeSnapshot.CardInstanceId))
+			{
+				NotifyCardMovementPresentation(
+					BeforeSnapshot,
+					*AfterSnapshot,
+					ETCGCardMoveReason::CardEffect,
+					ETCGCardTravelStyle::Generic);
+			}
+		};
+
+		PresentStackMember(FirstStackSnapshots, Depth);
+		PresentStackMember(SecondStackSnapshots, Depth);
+	}
+
 	UE_LOG(LogTemp, Warning,
 		TEXT("TCG Effect: Swapped unit zones First=%s Second=%s ZoneA=%s ZoneB=%s"),
-		FirstTopSnapshot->CardDefinitionId.IsNone() ? TEXT("None") : *FirstTopSnapshot->CardDefinitionId.ToString(),
-		SecondTopSnapshot->CardDefinitionId.IsNone() ? TEXT("None") : *SecondTopSnapshot->CardDefinitionId.ToString(),
+		FirstStackSnapshots[0].CardDefinitionId.IsNone() ? TEXT("None") : *FirstStackSnapshots[0].CardDefinitionId.ToString(),
+		SecondStackSnapshots[0].CardDefinitionId.IsNone() ? TEXT("None") : *SecondStackSnapshots[0].CardDefinitionId.ToString(),
 		*FirstZoneId.ToString(),
 		*SecondZoneId.ToString());
 
