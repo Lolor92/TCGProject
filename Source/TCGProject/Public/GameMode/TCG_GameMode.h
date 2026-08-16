@@ -5,6 +5,9 @@
 #include "TCG_GameMode.generated.h"
 
 class APlayerController;
+class AController;
+class ATCG_GameState;
+class ATCG_PlayerController;
 
 /**
  * GameMode exists only on the server.
@@ -20,8 +23,26 @@ public:
 
 	// Called on the server when a player joins.
 	virtual void PostLogin(APlayerController* NewPlayer) override;
+	virtual void Logout(AController* Exiting) override;
+
+	/**
+	 * Starts a match using the caller's saved deck for both players. The request is
+	 * accepted only from an assigned human controller while the match is waiting.
+	 */
+	bool RequestStartMatchWithSavedDeck(
+		ATCG_PlayerController* RequestingController,
+		const TArray<FName>& MainDeckCardIds,
+		const TArray<FName>& ExtraDeckCardIds,
+		FString& OutFailureReason);
 
 private:
-	// Simple counter used to assign player indexes.
-	int32 NextPlayerIndex = 0;
+	/** Starts both human-v-human and human-v-AI through one authoritative path. */
+	bool SetupAndStartMatch(bool bEnableTestAI);
+	bool IsRegisteredHumanController(const ATCG_PlayerController* Controller) const;
+	int32 FindAvailableHumanPlayerIndex() const;
+	int32 CountAssignedHumanPlayers() const;
+	void ReassignOnlyWaitingHumanToPlayerZero();
+	void MakeLateJoinerSpectator(APlayerController* NewPlayer) const;
+
+	bool bMatchStartupCommitted = false;
 };

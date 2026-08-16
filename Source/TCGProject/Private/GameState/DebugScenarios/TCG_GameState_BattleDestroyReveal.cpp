@@ -2,7 +2,7 @@
 
 namespace
 {
-	const FName DebugCard_BattleDestroyReveal = "Debug_Water_BattleDestroyReveal";
+	const FName DebugCard_BattleDestroyReveal = "Abyssoth";
 
 	FTCGCardInstance* FindTopDeckCard(ATCG_GameState* GameState, int32 PlayerIndex)
 	{
@@ -40,6 +40,37 @@ namespace
 		return Count;
 	}
 
+	bool HasExactLegalRevealPlayZone(
+		const ATCG_GameState* GameState,
+		const int32 PlayerIndex,
+		const FGuid& CardInstanceId,
+		const bool bAllowOccupiedZones)
+	{
+		if (!GameState || !GameState->IsValidPlayerIndex(PlayerIndex))
+		{
+			return false;
+		}
+
+		const FTCGCardInstance* Card = GameState->FindCardInstance(CardInstanceId);
+		if (!Card || Card->OwnerPlayerIndex != PlayerIndex || Card->Location != ETCGCardLocation::Deck)
+		{
+			return false;
+		}
+		(void)bAllowOccupiedZones;
+
+		for (int32 FieldIndex = 0; FieldIndex < ATCG_GameState::FieldZoneCount; ++FieldIndex)
+		{
+			const FName ZoneId = ATCG_GameState::GetFieldZoneId(PlayerIndex, FieldIndex);
+			FGuid ExistingStackId;
+			const bool bOccupied = GameState->FindStackIdInZone(ZoneId, ExistingStackId);
+			if (!bOccupied)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	bool MoveRevealedCardsWithChoice(ATCG_GameState* GameState, int32 PlayerIndex, const TArray<FGuid>& RevealedCardIds, const FGuid& ChosenCardId)
 	{
 		if (!GameState || !ChosenCardId.IsValid()) return false;
@@ -55,7 +86,7 @@ namespace
 			if (RevealedCardId == ChosenCardId) continue;
 			const FTCGCardInstance* OtherCardBeforeMove = GameState->FindCardInstance(RevealedCardId);
 			const FName OtherCardDefinitionId = OtherCardBeforeMove ? OtherCardBeforeMove->CardDefinitionId : NAME_None;
-			if (GameState->MoveCardToLocation(RevealedCardId, ETCGCardLocation::Graveyard))
+			if (GameState->MoveCardToLocation(RevealedCardId, ETCGCardLocation::Graveyard, ETCGCardMoveReason::CardEffect))
 			{
 				SentOtherCount++;
 				UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Reveal sent other card to graveyard Player=%d Card=%s"), PlayerIndex, *OtherCardDefinitionId.ToString());
@@ -78,6 +109,9 @@ bool ATCG_GameState::RevealTopDeckCardsAddElementToHand(int32 PlayerIndex, int32
 	const TArray<FGuid> RevealedCardIds = GetTopDeckCardIds(this, PlayerIndex, Count);
 	if (RevealedCardIds.Num() <= 0) return false;
 
+	FTCGEffectTargetFilter RevealedCardFilter = TargetFilter;
+	RevealedCardFilter.RequiredLocation = ETCGCardLocation::Deck;
+	RevealedCardFilter.bRequireTopCard = false;
 	FGuid ChosenCardId;
 	for (const FGuid& RevealedCardId : RevealedCardIds)
 	{
@@ -89,8 +123,12 @@ bool ATCG_GameState::RevealTopDeckCardsAddElementToHand(int32 PlayerIndex, int32
 			*RevealedCard->CardDefinitionId.ToString(),
 			static_cast<int32>(RevealedCard->Element));
 
-		const bool bMatchesElement = !TargetFilter.bRequireElement || RevealedCard->Element == TargetFilter.RequiredElement;
-		if (!ChosenCardId.IsValid() && bMatchesElement)
+		if (!ChosenCardId.IsValid()
+			&& IsCardEligibleForEffectTarget(
+				*RevealedCard,
+				RevealedCardFilter,
+				PlayerIndex,
+				FGuid()))
 		{
 			ChosenCardId = RevealedCardId;
 		}
@@ -105,7 +143,15 @@ bool ATCG_GameState::RevealTopDeckCardsAddElementToHand(int32 PlayerIndex, int32
 	return MoveRevealedCardsWithChoice(this, PlayerIndex, RevealedCardIds, ChosenCardId);
 }
 
-bool ATCG_GameState::BeginPendingRevealDeckChoice(int32 PlayerIndex, int32 Count, const FTCGEffectTargetFilter& TargetFilter, const FTCGEffectChainEntry& ChainEntry)
+bool ATCG_GameState::BeginPendingRevealDeckChoice(
+	int32 PlayerIndex,
+	int32 Count,
+	const FTCGEffectTargetFilter& TargetFilter,
+	const FTCGEffectChainEntry& ChainEntry,
+	bool bPlayChosenCardAndBottomRest,
+	ETCGCardLocation UnchosenCardDestination,
+	bool bAddChosenCardToHandAndBottomRest,
+	bool bBottomAllWhenNoEligibleCard)
 {
 	if (!IsValidPlayerIndex(PlayerIndex) || Count <= 0 || PendingRevealDeckChoice.bIsPending) return false;
 
@@ -119,6 +165,16 @@ bool ATCG_GameState::BeginPendingRevealDeckChoice(int32 PlayerIndex, int32 Count
 	PendingRevealDeckChoice.SourceCardInstanceId = ChainEntry.SourceCardInstanceId;
 	PendingRevealDeckChoice.ChainIndex = ChainEntry.ChainIndex;
 	PendingRevealDeckChoice.RevealedCardInstanceIds = RevealedCardIds;
+	PendingRevealDeckChoice.bPlayChosenCardAndBottomRest = bPlayChosenCardAndBottomRest;
+	PendingRevealDeckChoice.bAddChosenCardToHandAndBottomRest =
+		bAddChosenCardToHandAndBottomRest;
+	PendingRevealDeckChoice.UnchosenCardDestination = UnchosenCardDestination;
+
+	FTCGEffectTargetFilter RevealedCardFilter = TargetFilter;
+	RevealedCardFilter.RequiredLocation = ETCGCardLocation::Deck;
+	RevealedCardFilter.bRequireTopCard = false;
+	PendingRevealDeckChoice.TargetFilter = RevealedCardFilter;
+	const bool bAllowOccupiedZones = false;
 
 	for (const FGuid& RevealedCardId : RevealedCardIds)
 	{
@@ -130,8 +186,17 @@ bool ATCG_GameState::BeginPendingRevealDeckChoice(int32 PlayerIndex, int32 Count
 			*RevealedCard->CardDefinitionId.ToString(),
 			static_cast<int32>(RevealedCard->Element));
 
-		const bool bMatchesElement = !TargetFilter.bRequireElement || RevealedCard->Element == TargetFilter.RequiredElement;
-		if (bMatchesElement)
+		if (IsCardEligibleForEffectTarget(
+			*RevealedCard,
+			RevealedCardFilter,
+			PlayerIndex,
+			ChainEntry.SourceCardInstanceId)
+			&& (!bPlayChosenCardAndBottomRest
+				|| HasExactLegalRevealPlayZone(
+					this,
+					PlayerIndex,
+					RevealedCardId,
+					bAllowOccupiedZones)))
 		{
 			PendingRevealDeckChoice.EligibleCardInstanceIds.Add(RevealedCardId);
 		}
@@ -139,8 +204,30 @@ bool ATCG_GameState::BeginPendingRevealDeckChoice(int32 PlayerIndex, int32 Count
 
 	if (PendingRevealDeckChoice.EligibleCardInstanceIds.Num() <= 0)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Reveal choice found no matching card, cards stay on top deck in same order Player=%d Revealed=%d"), PlayerIndex, RevealedCardIds.Num());
+		if (bBottomAllWhenNoEligibleCard)
+		{
+			const TArray<FGuid> CardsToBottom =
+				PendingRevealDeckChoice.RevealedCardInstanceIds;
+			ClearPendingRevealDeckChoice();
+			bool bMovedAll = CardsToBottom.Num() == RevealedCardIds.Num();
+			for (const FGuid& CardId : CardsToBottom)
+			{
+				bMovedAll &= MoveCardToBottomOfDeck(
+					CardId,
+					ETCGCardMoveReason::CardEffect);
+			}
+			UE_LOG(LogTemp, Display,
+				TEXT("TCG Effect: Reveal found no eligible card; bottomed full group Player=%d Count=%d Success=%s"),
+				PlayerIndex,
+				CardsToBottom.Num(),
+				bMovedAll ? TEXT("true") : TEXT("false"));
+			return bMovedAll;
+		}
 		ClearPendingRevealDeckChoice();
+		UE_LOG(LogTemp, Warning,
+			TEXT("TCG Effect: Reveal choice fizzled Player=%d Reason=NoEligiblePlayableRevealedCard Revealed=%d"),
+			PlayerIndex,
+			RevealedCardIds.Num());
 		return false;
 	}
 
@@ -158,10 +245,94 @@ bool ATCG_GameState::SubmitPendingRevealDeckChoice(int32 PlayerIndex, const FGui
 	if (!ChosenCardInstanceId.IsValid() || !PendingRevealDeckChoice.EligibleCardInstanceIds.Contains(ChosenCardInstanceId)) return false;
 
 	const TArray<FGuid> RevealedCardIds = PendingRevealDeckChoice.RevealedCardInstanceIds;
+	const bool bPlayChosenCardAndBottomRest = PendingRevealDeckChoice.bPlayChosenCardAndBottomRest;
+	const bool bAddChosenCardToHandAndBottomRest =
+		PendingRevealDeckChoice.bAddChosenCardToHandAndBottomRest;
+	const ETCGCardLocation UnchosenCardDestination =
+		PendingRevealDeckChoice.UnchosenCardDestination;
+	const FTCGCardInstance* ChosenCard = FindCardInstance(ChosenCardInstanceId);
+	const bool bAllowOccupiedZones = false;
+	if (!ChosenCard
+		|| !IsCardEligibleForEffectTarget(
+			*ChosenCard,
+			PendingRevealDeckChoice.TargetFilter,
+			PlayerIndex,
+			PendingRevealDeckChoice.SourceCardInstanceId)
+		|| (bPlayChosenCardAndBottomRest
+			&& !HasExactLegalRevealPlayZone(
+				this,
+				PlayerIndex,
+				ChosenCardInstanceId,
+				bAllowOccupiedZones)))
+	{
+		ClearPendingRevealDeckChoice();
+		ResumeSuspendedEffectResolution(false);
+		return false;
+	}
+	if (bPlayChosenCardAndBottomRest)
+	{
+		TArray<FGuid> UnchosenCardIds;
+		for (const FGuid& RevealedCardId : RevealedCardIds)
+		{
+			if (RevealedCardId != ChosenCardInstanceId)
+			{
+				UnchosenCardIds.Add(RevealedCardId);
+			}
+		}
+
+		ClearPendingRevealDeckChoice();
+		const bool bZoneChoiceStarted = BeginPendingPlayToEmptyZoneChoice(
+				PlayerIndex,
+				SuspendedEffectChainEntry,
+				bAllowOccupiedZones,
+				ChosenCardInstanceId);
+		if (!bZoneChoiceStarted)
+		{
+			ResumeSuspendedEffectResolution(false);
+			return false;
+		}
+
+		// Preserve the revealed group until the player chooses a zone. The selected
+		// card must enter play first so its inherited/global watchers can see
+		// the subsequent Deck -> Graveyard event from the remaining revealed cards.
+		PendingPlayToEmptyZoneChoice.DeferredCardInstanceIds = MoveTemp(UnchosenCardIds);
+		PendingPlayToEmptyZoneChoice.DeferredCardDestination = UnchosenCardDestination;
+		ForceNetUpdate();
+		return true;
+	}
+	if (bAddChosenCardToHandAndBottomRest)
+	{
+		bool bMovedAll = MoveCardToLocation(
+			ChosenCardInstanceId,
+			ETCGCardLocation::Hand,
+			ETCGCardMoveReason::CardEffect);
+		for (const FGuid& RevealedCardId : RevealedCardIds)
+		{
+			if (RevealedCardId == ChosenCardInstanceId)
+			{
+				continue;
+			}
+			bMovedAll &= MoveCardToBottomOfDeck(
+				RevealedCardId,
+				ETCGCardMoveReason::CardEffect);
+		}
+		ClearPendingRevealDeckChoice();
+		ResumeSuspendedEffectResolution(bMovedAll);
+		return bMovedAll;
+	}
 	const bool bMoved = MoveRevealedCardsWithChoice(this, PlayerIndex, RevealedCardIds, ChosenCardInstanceId);
-	if (!bMoved) return false;
+	if (!bMoved)
+	{
+		UE_LOG(LogTemp, Warning,
+			TEXT("TCG Effect: Pending reveal choice fizzled Player=%d Reason=RevealedCardNoLongerAvailable"),
+			PlayerIndex);
+		ClearPendingRevealDeckChoice();
+		ResumeSuspendedEffectResolution(false);
+		return false;
+	}
 
 	ClearPendingRevealDeckChoice();
+	ResumeSuspendedEffectResolution(true);
 	return true;
 }
 
@@ -181,7 +352,7 @@ namespace
 		const FName SentCardDefinitionId = TopDeckCard->CardDefinitionId;
 		const bool bWasBattleDestroyRevealCard = SentCardDefinitionId == DebugCard_BattleDestroyReveal;
 
-		if (!GameState->MoveCardToLocation(SentCardId, ETCGCardLocation::Graveyard)) return false;
+		if (!GameState->MoveCardToLocation(SentCardId, ETCGCardLocation::Graveyard, ETCGCardMoveReason::CardEffect)) return false;
 
 		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Battle destroy effect sent top deck card to graveyard Player=%d Card=%s"),
 			PlayerIndex,

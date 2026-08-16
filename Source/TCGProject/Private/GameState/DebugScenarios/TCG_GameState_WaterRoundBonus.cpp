@@ -1,47 +1,37 @@
 #include "GameState/TCG_GameState.h"
+#include "GameState/TCG_CardMovementService.h"
+#include "GameState/TCG_CardQueryService.h"
+#include "GameState/TCG_PresentationConstants.h"
 
 namespace
 {
-	const FName DebugCard_WaterRoundBonus = "Debug_Water_RoundBonus";
-
-	FTCGEffectStep MakeRoundBonusStep()
-	{
-		FTCGEffectStep Step;
-		Step.StepType = ETCGEffectStepType::BoostAllOwnUnitsThisRound;
-		Step.TargetMode = ETCGEffectTargetMode::Controller;
-		Step.Value = 1;
-		Step.TargetFilter.OwnerMode = ETCGEffectTargetMode::Controller;
-		Step.TargetFilter.RequiredLocation = ETCGCardLocation::Board;
-		Step.TargetFilter.bRequireTopCard = true;
-		Step.TargetFilter.bRequireElement = true;
-		Step.TargetFilter.RequiredElement = ETCGCardElement::Water;
-		return Step;
-	}
+	const FName DebugCard_WaterRoundBonus = "Ripplemare";
 }
 
-int32 ATCG_GameState::SendTopDeckCardsToGraveyard(int32 PlayerIndex, int32 Count)
+int32 ATCG_GameState::SendTopDeckCardsToGraveyard(
+	int32 PlayerIndex,
+	int32 Count,
+	TArray<FGuid>* OutSentCardInstanceIds)
 {
-	if (!IsValidPlayerIndex(PlayerIndex) || Count <= 0) return 0;
-	int32 SentCount = 0;
-	for (int32 Index = 0; Index < Count; ++Index)
-	{
-		FTCGCardInstance* TopDeckCard = nullptr;
-		for (FTCGCardInstance& Card : MatchCards)
-		{
-			if (Card.OwnerPlayerIndex != PlayerIndex || Card.Location != ETCGCardLocation::Deck) continue;
-			if (!TopDeckCard || Card.LocationIndex > TopDeckCard->LocationIndex) TopDeckCard = &Card;
-		}
-		if (!TopDeckCard) break;
+	return UTCG_CardMovementService::SendTopDeckCardsToGraveyard(
+		this,
+		PlayerIndex,
+		Count,
+		ETCGCardMoveReason::CardEffect,
+		OutSentCardInstanceIds);
+}
 
-		const FGuid SentCardId = TopDeckCard->CardInstanceId;
-		const FName SentCardDefinitionId = TopDeckCard->CardDefinitionId;
-		if (!MoveCardToLocation(SentCardId, ETCGCardLocation::Graveyard)) break;
-
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Sent top deck card to graveyard Player=%d Card=%s"), PlayerIndex, *SentCardDefinitionId.ToString());
-		HandleCardSentToGraveyard(SentCardId);
-		SentCount++;
-	}
-	return SentCount;
+bool ATCG_GameState::SendTopDeckCardsToGraveyardForBothPlayers(
+	int32 Count,
+	TArray<FGuid>* OutPlayer0SentCardInstanceIds,
+	TArray<FGuid>* OutPlayer1SentCardInstanceIds)
+{
+	return UTCG_CardMovementService::SendTopDeckCardsToGraveyardForBothPlayers(
+		this,
+		Count,
+		ETCGCardMoveReason::CardEffect,
+		OutPlayer0SentCardInstanceIds,
+		OutPlayer1SentCardInstanceIds);
 }
 
 bool ATCG_GameState::GrantTemporaryAttackToUnits(int32 PlayerIndex, const FTCGEffectTargetFilter& TargetFilter, int32 Amount)
@@ -52,6 +42,7 @@ bool ATCG_GameState::GrantTemporaryAttackToUnits(int32 PlayerIndex, const FTCGEf
 	{
 		if (Card.OwnerPlayerIndex != PlayerIndex || Card.Location != ETCGCardLocation::Board) continue;
 		if (TargetFilter.bRequireElement && Card.Element != TargetFilter.RequiredElement) continue;
+		if (!UTCG_CardQueryService::DoesCardMatchKindFilter(this, Card, TargetFilter)) continue;
 		if (TargetFilter.bRequireTopCard)
 		{
 			const FTCGCardInstance* TopCard = FindTopCardInStack(Card.StackId);
@@ -62,55 +53,163 @@ bool ATCG_GameState::GrantTemporaryAttackToUnits(int32 PlayerIndex, const FTCGEf
 		Record.TargetCardInstanceId = Card.CardInstanceId;
 		Record.Amount = Amount;
 		Record.RoundApplied = RoundNumber;
+		Record.bExpiresAtEndOfBattlePhase = false;
 		TemporaryAttackBoosts.Add(Record);
 		ChangedCount++;
+	}
+	if (ChangedCount > 0)
+	{
+		RegisterConcurrentEffectPresentationHold(
+			TCGPresentationTiming::StatChangePulseDurationSeconds);
 	}
 	UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Round attack bonus Player=%d Amount=%d Changed=%d Round=%d"), PlayerIndex, Amount, ChangedCount, RoundNumber);
 	return ChangedCount > 0;
 }
 
+bool ATCG_GameState::GrantBattlePhaseAttackToUnits(
+	int32 PlayerIndex,
+	const FTCGEffectTargetFilter& TargetFilter,
+	int32 Amount)
+{
+	if (!IsValidPlayerIndex(PlayerIndex) || Amount == 0)
+	{
+		return false;
+	}
+
+	int32 ChangedCount = 0;
+	for (FTCGCardInstance& Card : MatchCards)
+	{
+		if (Card.OwnerPlayerIndex != PlayerIndex || Card.Location != ETCGCardLocation::Board)
+		{
+			continue;
+		}
+		if (TargetFilter.bRequireElement && Card.Element != TargetFilter.RequiredElement)
+		{
+			continue;
+		}
+		if (!UTCG_CardQueryService::DoesCardMatchKindFilter(this, Card, TargetFilter))
+		{
+			continue;
+		}
+		if (TargetFilter.bRequireTopCard)
+		{
+			const FTCGCardInstance* TopCard = FindTopCardInStack(Card.StackId);
+			if (!TopCard || TopCard->CardInstanceId != Card.CardInstanceId)
+			{
+				continue;
+			}
+		}
+
+		Card.AttackModifier += Amount;
+
+		FTCGTemporaryAttackBoost Record;
+		Record.TargetCardInstanceId = Card.CardInstanceId;
+		Record.Amount = Amount;
+		Record.RoundApplied = RoundNumber;
+		Record.bExpiresAtEndOfBattlePhase = true;
+		TemporaryAttackBoosts.Add(Record);
+		ChangedCount++;
+	}
+	if (ChangedCount > 0)
+	{
+		RegisterConcurrentEffectPresentationHold(
+			TCGPresentationTiming::StatChangePulseDurationSeconds);
+	}
+
+	return ChangedCount > 0;
+}
+
+bool ATCG_GameState::GrantBattlePhaseAttackToUnit(
+	const FGuid& TargetCardInstanceId,
+	int32 Amount)
+{
+	if (Amount == 0)
+	{
+		return false;
+	}
+
+	FTCGCardInstance* TargetCard = FindCardInstance(TargetCardInstanceId);
+	if (!TargetCard
+		|| TargetCard->Location != ETCGCardLocation::Board
+		|| !TargetCard->StackId.IsValid())
+	{
+		return false;
+	}
+	const FTCGCardInstance* CurrentTopCard = FindTopCardInStack(TargetCard->StackId);
+	if (!CurrentTopCard || CurrentTopCard->CardInstanceId != TargetCardInstanceId)
+	{
+		return false;
+	}
+
+	TargetCard->AttackModifier += Amount;
+
+	FTCGTemporaryAttackBoost Record;
+	Record.TargetCardInstanceId = TargetCard->CardInstanceId;
+	Record.Amount = Amount;
+	Record.RoundApplied = RoundNumber;
+	Record.bExpiresAtEndOfBattlePhase = true;
+	TemporaryAttackBoosts.Add(Record);
+	RegisterConcurrentEffectPresentationHold(
+		TCGPresentationTiming::StatChangePulseDurationSeconds);
+	return true;
+}
+
 void ATCG_GameState::ClearExpiredTemporaryAttackBoosts()
 {
+	bool bVisibleAttackChanged = false;
 	for (int32 Index = TemporaryAttackBoosts.Num() - 1; Index >= 0; --Index)
 	{
 		const FTCGTemporaryAttackBoost Record = TemporaryAttackBoosts[Index];
 		if (Record.RoundApplied == RoundNumber) continue;
-		if (FTCGCardInstance* Card = FindCardInstance(Record.TargetCardInstanceId)) Card->AttackModifier -= Record.Amount;
+		if (FTCGCardInstance* Card = FindCardInstance(Record.TargetCardInstanceId))
+		{
+			Card->AttackModifier -= Record.Amount;
+			const FTCGCardInstance* TopCard =
+				Card->Location == ETCGCardLocation::Board && Card->StackId.IsValid()
+					? FindTopCardInStack(Card->StackId)
+					: nullptr;
+			bVisibleAttackChanged |= Record.Amount != 0
+				&& TopCard
+				&& TopCard->CardInstanceId == Card->CardInstanceId;
+		}
 		TemporaryAttackBoosts.RemoveAt(Index);
+	}
+	if (bVisibleAttackChanged)
+	{
+		RegisterConcurrentEffectPresentationHold(
+			TCGPresentationTiming::StatChangePulseDurationSeconds);
 	}
 }
 
-bool ATCG_GameState::HandleCardSentToGraveyard(const FGuid& SentCardInstanceId)
+void ATCG_GameState::ClearBattlePhaseTemporaryAttackBoosts()
 {
-	const FTCGCardInstance* SentCard = FindCardInstance(SentCardInstanceId);
-	if (!SentCard || SentCard->Location != ETCGCardLocation::Graveyard || !IsValidPlayerIndex(SentCard->OwnerPlayerIndex)) return false;
-	if (SentCard->Element != ETCGCardElement::Water) return false;
-
-	bool bAny = false;
-	for (const FTCGCardInstance& SourceCard : MatchCards)
+	bool bVisibleAttackChanged = false;
+	for (int32 Index = TemporaryAttackBoosts.Num() - 1; Index >= 0; --Index)
 	{
-		if (SourceCard.OwnerPlayerIndex != SentCard->OwnerPlayerIndex || SourceCard.Location != ETCGCardLocation::Board) continue;
-		TArray<FTCGCardEffectRef> EffectRefs;
-		GetPrintedEffectRefsForCard(SourceCard, EffectRefs);
-		if (EffectRefs.Num() <= 0 && SourceCard.CardDefinitionId == DebugCard_WaterRoundBonus)
+		const FTCGTemporaryAttackBoost Record = TemporaryAttackBoosts[Index];
+		if (!Record.bExpiresAtEndOfBattlePhase)
 		{
-			FTCGCardEffectRef FallbackEffect;
-			FallbackEffect.Trigger = ETCGEffectTrigger::OnCardSentToYourGraveyard;
-			FallbackEffect.Steps.Add(MakeRoundBonusStep());
-			EffectRefs.Add(FallbackEffect);
+			continue;
 		}
-		for (const FTCGCardEffectRef& EffectRef : EffectRefs)
+
+		if (FTCGCardInstance* Card = FindCardInstance(Record.TargetCardInstanceId))
 		{
-			if (!DoesCardEffectMatchTrigger(EffectRef, ETCGEffectTrigger::OnCardSentToYourGraveyard)) continue;
-			for (const FTCGEffectStep& Step : EffectRef.Steps)
-			{
-				if (Step.StepType != ETCGEffectStepType::BoostAllOwnUnitsThisRound) continue;
-				if (Step.TargetFilter.bRequireElement && SentCard->Element != Step.TargetFilter.RequiredElement) continue;
-				bAny |= GrantTemporaryAttackToUnits(SentCard->OwnerPlayerIndex, Step.TargetFilter, Step.Value == 0 ? 1 : Step.Value);
-			}
+			Card->AttackModifier -= Record.Amount;
+			const FTCGCardInstance* TopCard =
+				Card->Location == ETCGCardLocation::Board && Card->StackId.IsValid()
+					? FindTopCardInStack(Card->StackId)
+					: nullptr;
+			bVisibleAttackChanged |= Record.Amount != 0
+				&& TopCard
+				&& TopCard->CardInstanceId == Card->CardInstanceId;
 		}
+		TemporaryAttackBoosts.RemoveAt(Index);
 	}
-	return bAny;
+	if (bVisibleAttackChanged)
+	{
+		RegisterConcurrentEffectPresentationHold(
+			TCGPresentationTiming::StatChangePulseDurationSeconds);
+	}
 }
 
 void ATCG_GameState::RunDebugWaterGraveyardBoostScenario()

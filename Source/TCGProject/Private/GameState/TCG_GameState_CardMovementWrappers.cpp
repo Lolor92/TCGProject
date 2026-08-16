@@ -1,9 +1,14 @@
 #include "GameState/TCG_GameState.h"
 #include "GameState/TCG_CardMovementService.h"
 
-bool ATCG_GameState::MoveBottomOverlayToGraveyard(const FGuid& TargetCardInstanceId)
+bool ATCG_GameState::MoveBottomOverlayToGraveyard(
+	const FGuid& TargetCardInstanceId,
+	ETCGCardMoveReason MoveReason)
 {
-	return UTCG_CardMovementService::MoveBottomOverlayToGraveyard(this, TargetCardInstanceId);
+	return UTCG_CardMovementService::MoveBottomOverlayToGraveyard(
+		this,
+		TargetCardInstanceId,
+		MoveReason);
 }
 
 bool ATCG_GameState::PlayGraveyardCardToEmptyZone(const FGuid& CardInstanceId, FName ZoneId)
@@ -21,9 +26,16 @@ bool ATCG_GameState::ResolveAttackMillTwoWaterBounceBattlingUnit(const FGuid& So
 	return UTCG_CardMovementService::ResolveAttackMillTwoWaterBounceBattlingUnit(this, SourceCardInstanceId, BattleTargetCardInstanceId);
 }
 
-int32 ATCG_GameState::DiscardCardsFromHand(int32 PlayerIndex, int32 Count)
+int32 ATCG_GameState::DiscardCardsFromHand(
+	int32 PlayerIndex,
+	int32 Count,
+	ETCGCardMoveReason MoveReason)
 {
-	return UTCG_CardMovementService::DiscardCardsFromHand(this, PlayerIndex, Count);
+	return UTCG_CardMovementService::DiscardCardsFromHand(
+		this,
+		PlayerIndex,
+		Count,
+		MoveReason);
 }
 
 bool ATCG_GameState::MoveCardToTopOfDeck(const FGuid& CardInstanceId)

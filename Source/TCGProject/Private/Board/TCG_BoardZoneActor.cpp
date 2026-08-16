@@ -120,7 +120,7 @@ void ATCG_BoardZoneActor::SetPlacementHighlightActive(const bool bActive)
 
 void ATCG_BoardZoneActor::HandleClicked(AActor* TouchedActor, FKey ButtonPressed)
 {
-	if (ZoneId.IsNone() || !GetWorld())
+	if (ButtonPressed != EKeys::LeftMouseButton || ZoneId.IsNone() || !GetWorld())
 	{
 		return;
 	}
@@ -131,5 +131,5 @@ void ATCG_BoardZoneActor::HandleClicked(AActor* TouchedActor, FKey ButtonPressed
 		return;
 	}
 
-	TCGPlayerController->TryPlaySelectedHandCardToZone(ZoneId);
+	TCGPlayerController->HandleCardZoneActorClicked(ZoneId);
 }

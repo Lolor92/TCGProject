@@ -11,6 +11,8 @@ int32 ATCG_GameState::BuildYourUnitDestroyedGraveyardResponseChain(
 	}
 
 	const int32 StartingCount = OutChain.Num();
+	const FTCGCardInstance* DestroyedUnit = FindCardInstance(
+		DestroyedTopCardInstanceId);
 
 	TArray<FTCGCardInstance> GraveyardCards;
 	GetCardsInLocation(DestroyedUnitOwnerPlayerIndex, ETCGCardLocation::Graveyard, GraveyardCards);
@@ -19,6 +21,8 @@ int32 ATCG_GameState::BuildYourUnitDestroyedGraveyardResponseChain(
 	{
 		if (GraveyardCard.OwnerPlayerIndex != DestroyedUnitOwnerPlayerIndex) continue;
 		if (GraveyardCard.Location != ETCGCardLocation::Graveyard) continue;
+		if (IsExcludedTriggerWitnessForCurrentDestructionEvent(
+			GraveyardCard.CardInstanceId)) continue;
 
 		TArray<FTCGCardEffectRef> EffectRefs;
 		GetPrintedEffectRefsForCard(GraveyardCard, EffectRefs);
@@ -27,6 +31,24 @@ int32 ATCG_GameState::BuildYourUnitDestroyedGraveyardResponseChain(
 		{
 			if (DoesCardEffectMatchTrigger(EffectRef, ETCGEffectTrigger::OnYourUnitDestroyed))
 			{
+				// "An allied Unit" means another Unit. A graveyard responder that
+				// was itself just destroyed may opt into this distinction through
+				// the ordinary source-exclusion trigger filter.
+				if (EffectRef.TriggerFilter.bExcludeSourceCard
+					&& GraveyardCard.CardInstanceId == DestroyedTopCardInstanceId)
+				{
+					continue;
+				}
+				if (EffectRef.TriggerFilter.bRequireCardKind
+					&& (!DestroyedUnit
+						|| !IsCardEligibleForEffectTarget(
+							*DestroyedUnit,
+							EffectRef.TriggerFilter,
+							GraveyardCard.OwnerPlayerIndex,
+							GraveyardCard.CardInstanceId)))
+				{
+					continue;
+				}
 				AddCardEffectRefToChain(
 					OutChain,
 					GraveyardCard.CardInstanceId,
@@ -67,6 +89,8 @@ GetCardsInLocation(DestroyedUnitOwnerPlayerIndex, ETCGCardLocation::Graveyard, G
 
 for (const FTCGCardInstance& GraveyardCard : GraveyardCards)
 {
+if (IsExcludedTriggerWitnessForCurrentDestructionEvent(
+GraveyardCard.CardInstanceId)) continue;
 TArray<FTCGCardEffectRef> EffectRefs;
 GetPrintedEffectRefsForCard(GraveyardCard, EffectRefs);
 

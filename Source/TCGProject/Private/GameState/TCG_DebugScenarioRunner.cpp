@@ -1,6 +1,7 @@
 #include "GameState/TCG_DebugScenarioRunner.h"
 #include "GameState/TCG_GameState.h"
 #include "Cards/TCG_CardDefinition.h"
+#include "Math/RandomStream.h"
 
 namespace
 {
@@ -8,8 +9,7 @@ namespace
 	{
 		NormalRoundFlow,
 		WraparoundBattle,
-		RoundLimitTiebreak,
-		OverlayPlacement,
+		EmptyZoneOnlyPlacement,
 		HandDetachResponse,
 		MachineMaterialRecovery,
 		GraveyardMachineProtection,
@@ -26,13 +26,10 @@ namespace
 		OverdrivePilotKaia
 	};
 
-	constexpr ETCGDebugRunnerScenario DebugRunnerScenario = ETCGDebugRunnerScenario::CardEffectMaterialGraveyardPlayWrongMaterialCount;
+	constexpr ETCGDebugRunnerScenario DebugRunnerScenario = ETCGDebugRunnerScenario::NormalRoundFlow;
 	constexpr bool bDebugRunnerLogDebugSetup = false;
 	constexpr bool bDebugRunnerLogRoundFlow = true;
 	constexpr bool bDebugRunnerLogPlacementFlow = true;
-
-	const FName DebugRunnerCard_FireDeckA = "Debug_Fire_Deck_A";
-	const FName DebugRunnerCard_FireDeckB = "Debug_Fire_Deck_B";
 
 	static const TCHAR* GetTCGDebugRunnerMatchResultDebugName(ETCGMatchResult Result)
 	{
@@ -44,6 +41,67 @@ namespace
 		default: return TEXT("None");
 		}
 	}
+
+	static bool ShuffleSeededDeck(ATCG_GameState* GameState, const int32 PlayerIndex)
+	{
+		if (!GameState || !GameState->HasAuthority())
+		{
+			return false;
+		}
+
+		// Use a private stream with a fresh nonce for every deck in every match.
+		// FMath::RandRange uses process-global state, which can make PIE shuffle
+		// behavior depend on unrelated random calls and editor lifetime. NewGuid is
+		// generated on the authority for each call, so restarting Play or reseeding a
+		// match cannot intentionally replay a previous deck order.
+		const FGuid ShuffleNonce = FGuid::NewGuid();
+		uint32 ShuffleSeedBits = HashCombine(GetTypeHash(ShuffleNonce), GetTypeHash(PlayerIndex));
+		if (ShuffleSeedBits == 0u)
+		{
+			ShuffleSeedBits = 0x6D2B79F5u;
+		}
+		FRandomStream ShuffleRandom(static_cast<int32>(ShuffleSeedBits));
+
+		TArray<int32> DeckCardIndices;
+		for (int32 CardIndex = 0; CardIndex < GameState->MatchCards.Num(); ++CardIndex)
+		{
+			const FTCGCardInstance& Card = GameState->MatchCards[CardIndex];
+			if (Card.OwnerPlayerIndex == PlayerIndex && Card.Location == ETCGCardLocation::Deck)
+			{
+				DeckCardIndices.Add(CardIndex);
+			}
+		}
+
+		// Shuffle only on the authority. Card identity and the MatchCards array stay
+		// untouched; the random permutation is represented by the deck's persistent
+		// LocationIndex values, where the highest index remains the top card.
+		for (int32 Index = DeckCardIndices.Num() - 1; Index > 0; --Index)
+		{
+			DeckCardIndices.Swap(Index, ShuffleRandom.RandRange(0, Index));
+		}
+
+		TSet<int32> AssignedLocationIndices;
+		for (int32 LocationIndex = 0; LocationIndex < DeckCardIndices.Num(); ++LocationIndex)
+		{
+			FTCGCardInstance& Card = GameState->MatchCards[DeckCardIndices[LocationIndex]];
+			Card.LocationIndex = LocationIndex;
+			AssignedLocationIndices.Add(Card.LocationIndex);
+		}
+
+		const bool bValidPermutation = AssignedLocationIndices.Num() == DeckCardIndices.Num()
+			&& (DeckCardIndices.IsEmpty()
+				|| (AssignedLocationIndices.Contains(0)
+					&& AssignedLocationIndices.Contains(DeckCardIndices.Num() - 1)));
+		if (bValidPermutation)
+		{
+			UE_LOG(LogTemp, Display,
+				TEXT("TCG Deck: Shuffled authoritative startup deck Player=%d Cards=%d TopLocationIndex=%d"),
+				PlayerIndex,
+				DeckCardIndices.Num(),
+				DeckCardIndices.Num() - 1);
+		}
+		return bValidPermutation;
+	}
 }
 
 void UTCG_DebugScenarioRunner::CreateDebugTestCards(ATCG_GameState* GameState)
@@ -51,30 +109,403 @@ void UTCG_DebugScenarioRunner::CreateDebugTestCards(ATCG_GameState* GameState)
 	SetupDebugMatch(GameState);
 }
 
-void UTCG_DebugScenarioRunner::SetupDebugMatch(ATCG_GameState* GameState)
+bool UTCG_DebugScenarioRunner::SetupDebugMatch(ATCG_GameState* GameState)
 {
-	if (!GameState) return;
+	if (!GameState)
+	{
+		return false;
+	}
+	if (!GameState->HasAuthority())
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("TCG Deck: Match seeding and startup shuffle must run on the authority."));
+		return false;
+	}
 
 	GameState->MatchCards.Empty();
-	GameState->ValidateDebugCardDefinitions();
+	GameState->LoadCardDefinitionsFromDataFolder();
 
-	for (int32 CopyIndex = 0; CopyIndex < 2; ++CopyIndex)
+	// Legacy deterministic package retained as unreachable historical debug
+	// scaffolding. Standard matches always build from the authoritative recipe.
+	if constexpr (false)
 	{
-		GameState->AddDebugCardInstance("Debug_Earth_Deck_A", ETCGCardElement::Earth, 1, 0, ETCGCardLocation::Deck);
-		GameState->AddDebugCardInstance("Debug_Earth_Deck_B", ETCGCardElement::Earth, 1, 0, ETCGCardLocation::Deck);
-		GameState->AddDebugCardInstance(DebugRunnerCard_FireDeckA, ETCGCardElement::Fire, 2, 0, ETCGCardLocation::Deck);
-		GameState->AddDebugCardInstance(DebugRunnerCard_FireDeckB, ETCGCardElement::Fire, 3, 0, ETCGCardLocation::Deck);
-		GameState->AddDebugCardInstance("Debug_Dark_Deck_A", ETCGCardElement::Dark, 5, 1, ETCGCardLocation::Deck);
-		GameState->AddDebugCardInstance("Debug_Dark_Deck_B", ETCGCardElement::Dark, 2, 1, ETCGCardLocation::Deck);
-		GameState->AddDebugCardInstance("Debug_Light_Deck_A", ETCGCardElement::Light, 4, 1, ETCGCardLocation::Deck);
-		GameState->AddDebugCardInstance("Debug_Light_Deck_A", ETCGCardElement::Light, 4, 1, ETCGCardLocation::Deck);
+		static const FName CinderlinkFamiliarId(TEXT("CinderlinkFamiliar"));
+		static const FName AshenRekindlerId(TEXT("AshenRekindler"));
+		static const FName EmbercrestHeraldId(TEXT("EmbercrestHerald"));
+		static const FName CinderwakeRescuerId(TEXT("CinderwakeRescuer"));
+		static const FName EmberglassSeerId(TEXT("EmberglassSeer"));
+		static const FName CinderpathConduitId(TEXT("CinderpathConduit"));
+		static const FName AshcoilCuratorId(TEXT("AshcoilCurator"));
+		static const FName CinderwatchKeeperId(TEXT("CinderwatchKeeper"));
+		static const FName EmbertradeBrokerId(TEXT("EmbertradeBroker"));
+		static const FName PyreboundResponderId(TEXT("PyreboundResponder"));
+		static const FName HearthsiftAdeptId(TEXT("HearthsiftAdept"));
+		static const FName GraveflameRevenantId(TEXT("GraveflameRevenant"));
+		static const FName AshguardInterceptorId(TEXT("AshguardInterceptor"));
+		static const FName CinderRallyistId(TEXT("CinderRallyist"));
+		static const FName PyreheartChannelerId(TEXT("PyreheartChanneler"));
+		static const FName EmberwatchReviverId(TEXT("EmberwatchReviver"));
+		static const FName InfernoAscendantId(TEXT("InfernoAscendant"));
+		static const FName BlazeboundVanguardId(TEXT("BlazeboundVanguard"));
+		static const FName WildfireAvengerId(TEXT("WildfireAvenger"));
+		static const FName RusalkaId(TEXT("Rusalka"));
+		const TArray<FName> RequiredFireCardIds =
+		{
+			CinderlinkFamiliarId,
+			AshenRekindlerId,
+			EmbercrestHeraldId,
+			CinderwakeRescuerId,
+			EmberglassSeerId,
+			CinderpathConduitId,
+			AshcoilCuratorId,
+			CinderwatchKeeperId,
+			EmbertradeBrokerId,
+			PyreboundResponderId,
+			HearthsiftAdeptId,
+			GraveflameRevenantId,
+			AshguardInterceptorId,
+			CinderRallyistId,
+			PyreheartChannelerId,
+			EmberwatchReviverId,
+			InfernoAscendantId,
+			BlazeboundVanguardId,
+			WildfireAvengerId,
+		};
+		const TArray<FName> NewFireDeckIds =
+		{
+			AshcoilCuratorId,
+			CinderwatchKeeperId,
+			EmbertradeBrokerId,
+			PyreboundResponderId,
+			HearthsiftAdeptId,
+			GraveflameRevenantId,
+			AshguardInterceptorId,
+			CinderRallyistId,
+			PyreheartChannelerId,
+			EmberwatchReviverId,
+			InfernoAscendantId,
+			BlazeboundVanguardId,
+			WildfireAvengerId,
+		};
+
+		TMap<FName, const UTCG_CardDefinition*> FireCardDefinitions;
+		const UTCG_CardDefinition* RusalkaDefinition = nullptr;
+		for (const TObjectPtr<UTCG_CardDefinition>& CardDefinition : GameState->DebugCardDefinitions)
+		{
+			if (!CardDefinition)
+			{
+				continue;
+			}
+
+			if (CardDefinition->CardDefinitionId == RusalkaId)
+			{
+				if (RusalkaDefinition || CardDefinition->Element != ETCGCardElement::Water
+					|| CardDefinition->Cost != 1)
+				{
+					UE_LOG(LogTemp, Error,
+						TEXT("TCG Fire Test: Rusalka must be one unique Cost 1 Water definition."));
+					GameState->MatchCards.Empty();
+					return false;
+				}
+				RusalkaDefinition = CardDefinition.Get();
+				continue;
+			}
+
+			if (!RequiredFireCardIds.Contains(CardDefinition->CardDefinitionId))
+			{
+				continue;
+			}
+
+			if (FireCardDefinitions.Contains(CardDefinition->CardDefinitionId)
+				|| CardDefinition->Element != ETCGCardElement::Fire)
+			{
+				UE_LOG(LogTemp, Error,
+					TEXT("TCG Fire Test: Required definition %s is duplicated or is not a Fire card."),
+					*CardDefinition->CardDefinitionId.ToString());
+				GameState->MatchCards.Empty();
+				return false;
+			}
+
+			FireCardDefinitions.Add(CardDefinition->CardDefinitionId, CardDefinition.Get());
+		}
+
+		if (FireCardDefinitions.Num() != RequiredFireCardIds.Num() || !RusalkaDefinition)
+		{
+			TArray<FString> MissingCardNames;
+			for (const FName RequiredCardId : RequiredFireCardIds)
+			{
+				if (!FireCardDefinitions.Contains(RequiredCardId))
+				{
+					MissingCardNames.Add(RequiredCardId.ToString());
+				}
+			}
+			if (!RusalkaDefinition)
+			{
+				MissingCardNames.Add(RusalkaId.ToString());
+			}
+
+			UE_LOG(LogTemp, Error,
+				TEXT("TCG Fire Test: Match seeding requires the authored Fire definitions and Cost 1 Water Rusalka. Missing=[%s]. Run the Fire and Water library scripts."),
+				*FString::Join(MissingCardNames, TEXT(", ")));
+			GameState->MatchCards.Empty();
+			return false;
+		}
+
+		for (int32 PlayerIndex = 0; PlayerIndex < 2; ++PlayerIndex)
+		{
+			if (!GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[AshenRekindlerId],
+					PlayerIndex,
+					ETCGCardLocation::Hand)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[CinderlinkFamiliarId],
+					PlayerIndex,
+					ETCGCardLocation::Hand)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[EmbercrestHeraldId],
+					PlayerIndex,
+					ETCGCardLocation::Graveyard)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[CinderwakeRescuerId],
+					PlayerIndex,
+					ETCGCardLocation::Graveyard)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[EmberglassSeerId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[CinderpathConduitId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[AshcoilCuratorId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[CinderwatchKeeperId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[EmbertradeBrokerId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[PyreboundResponderId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[HearthsiftAdeptId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[GraveflameRevenantId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[AshguardInterceptorId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[CinderRallyistId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[PyreheartChannelerId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[EmberwatchReviverId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[InfernoAscendantId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[BlazeboundVanguardId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					FireCardDefinitions[WildfireAvengerId],
+					PlayerIndex,
+					ETCGCardLocation::Deck)
+				|| !GameState->AddCardInstanceFromDefinition(
+					RusalkaDefinition,
+					PlayerIndex,
+					ETCGCardLocation::Deck))
+			{
+				UE_LOG(LogTemp, Error,
+					TEXT("TCG Fire Test: Failed to create the fixed opening package for Player %d."),
+					PlayerIndex);
+				GameState->MatchCards.Empty();
+				return false;
+			}
+		}
+
+		for (int32 PlayerIndex = 0; PlayerIndex < 2; ++PlayerIndex)
+		{
+			TArray<FTCGCardInstance> HandCards;
+			TArray<FTCGCardInstance> DeckCards;
+			TArray<FTCGCardInstance> GraveyardCards;
+			GameState->GetCardsInHand(PlayerIndex, HandCards);
+			GameState->GetCardsInDeck(PlayerIndex, DeckCards);
+			GameState->GetCardsInLocation(PlayerIndex, ETCGCardLocation::Graveyard, GraveyardCards);
+			const bool bHasAshenInHand = HandCards.ContainsByPredicate([&](const FTCGCardInstance& Card)
+			{
+				return Card.CardDefinitionId == AshenRekindlerId;
+			});
+			const bool bHasCinderlinkInHand = HandCards.ContainsByPredicate([&](const FTCGCardInstance& Card)
+			{
+				return Card.CardDefinitionId == CinderlinkFamiliarId;
+			});
+			const bool bHasWaterCostOneInDeck = DeckCards.ContainsByPredicate([&](const FTCGCardInstance& Card)
+			{
+				return Card.CardDefinitionId == RusalkaId
+					&& Card.Element == ETCGCardElement::Water
+					&& Card.Cost == 1;
+			});
+			const bool bHasRecoverableFireInGraveyard = GraveyardCards.ContainsByPredicate([&](const FTCGCardInstance& Card)
+			{
+				return Card.CardDefinitionId == EmbercrestHeraldId
+					&& Card.Element == ETCGCardElement::Fire
+					&& Card.Cost == 0;
+			});
+			bool bHasAllNewFireCardsInDeck = true;
+			for (const FName NewFireCardId : NewFireDeckIds)
+			{
+				bHasAllNewFireCardsInDeck &= DeckCards.ContainsByPredicate([&](const FTCGCardInstance& Card)
+				{
+					return Card.CardDefinitionId == NewFireCardId
+						&& Card.Element == ETCGCardElement::Fire;
+				});
+			}
+			if (HandCards.Num() != 2
+				|| !bHasAshenInHand
+				|| !bHasCinderlinkInHand
+				|| DeckCards.Num() != 16
+				|| !bHasWaterCostOneInDeck
+				|| !bHasAllNewFireCardsInDeck
+				|| GraveyardCards.Num() != 2
+				|| !bHasRecoverableFireInGraveyard)
+			{
+				UE_LOG(LogTemp, Error,
+					TEXT("TCG Fire Test: Fixed Fire package validation failed for Player %d (Hand=%d Deck=%d Graveyard=%d WaterCost1=%s NewFireCards=%s RecoverableFire=%s)."),
+					PlayerIndex,
+					HandCards.Num(),
+					DeckCards.Num(),
+					GraveyardCards.Num(),
+					bHasWaterCostOneInDeck ? TEXT("true") : TEXT("false"),
+					bHasAllNewFireCardsInDeck ? TEXT("true") : TEXT("false"),
+					bHasRecoverableFireInGraveyard ? TEXT("true") : TEXT("false"));
+				GameState->MatchCards.Empty();
+				return false;
+			}
+		}
+
+		UE_LOG(LogTemp, Display,
+			TEXT("TCG Fire Test: Seeded thirteen additional Fire cards in the unshuffled deck alongside the existing fixed Fire test package."));
+		return true;
+	}
+
+	TArray<const UTCG_CardDefinition*> PlayerDeckDefinitions[2];
+	TArray<const UTCG_CardDefinition*> PlayerExtraDeckDefinitions[2];
+	for (int32 PlayerIndex = 0; PlayerIndex < 2; ++PlayerIndex)
+	{
+		FString FailureReason;
+		if (!GameState->BuildDeckLoadoutDefinitionsForPlayer(
+			PlayerIndex,
+			PlayerDeckDefinitions[PlayerIndex],
+			PlayerExtraDeckDefinitions[PlayerIndex],
+			&FailureReason))
+		{
+			UE_LOG(LogTemp, Error,
+				TEXT("TCG Deck: Player %d recipe is invalid: %s"),
+				PlayerIndex,
+				*FailureReason);
+			GameState->MatchCards.Empty();
+			return false;
+		}
+
+		for (const UTCG_CardDefinition* CardDefinition : PlayerDeckDefinitions[PlayerIndex])
+		{
+			if (!GameState->AddCardInstanceFromDefinition(
+				CardDefinition,
+				PlayerIndex,
+				ETCGCardLocation::Deck))
+			{
+				UE_LOG(LogTemp, Error,
+					TEXT("TCG Deck: Failed to create %s for Player %d."),
+					CardDefinition ? *CardDefinition->CardDefinitionId.ToString() : TEXT("None"),
+					PlayerIndex);
+				GameState->MatchCards.Empty();
+				return false;
+			}
+		}
+
+		for (const UTCG_CardDefinition* CardDefinition : PlayerExtraDeckDefinitions[PlayerIndex])
+		{
+			if (!GameState->AddCardInstanceFromDefinition(
+				CardDefinition,
+				PlayerIndex,
+				ETCGCardLocation::ExtraDeck))
+			{
+				UE_LOG(LogTemp, Error,
+					TEXT("TCG Extra Deck: Failed to create %s for Player %d."),
+					CardDefinition ? *CardDefinition->CardDefinitionId.ToString() : TEXT("None"),
+					PlayerIndex);
+				GameState->MatchCards.Empty();
+				return false;
+			}
+		}
 	}
 
 	TArray<FTCGCardInstance> Player0Deck;
 	TArray<FTCGCardInstance> Player1Deck;
+	TArray<FTCGCardInstance> Player0ExtraDeck;
+	TArray<FTCGCardInstance> Player1ExtraDeck;
 	GameState->GetCardsInDeck(0, Player0Deck);
 	GameState->GetCardsInDeck(1, Player1Deck);
-	if (bDebugRunnerLogDebugSetup) UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Setup match decks P0=%d P1=%d"), Player0Deck.Num(), Player1Deck.Num());
+	GameState->GetCardsInLocation(0, ETCGCardLocation::ExtraDeck, Player0ExtraDeck);
+	GameState->GetCardsInLocation(1, ETCGCardLocation::ExtraDeck, Player1ExtraDeck);
+	const int32 ExpectedPlayer0DeckSize = PlayerDeckDefinitions[0].Num();
+	const int32 ExpectedPlayer1DeckSize = PlayerDeckDefinitions[1].Num();
+	if (Player0Deck.Num() != ExpectedPlayer0DeckSize
+		|| Player1Deck.Num() != ExpectedPlayer1DeckSize
+		|| Player0ExtraDeck.Num() != PlayerExtraDeckDefinitions[0].Num()
+		|| Player1ExtraDeck.Num() != PlayerExtraDeckDefinitions[1].Num())
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("TCG Deck: Match seeding failed. Main expected P0=%d P1=%d created P0=%d P1=%d; Extra created P0=%d P1=%d."),
+			ExpectedPlayer0DeckSize,
+			ExpectedPlayer1DeckSize,
+			Player0Deck.Num(),
+			Player1Deck.Num(),
+			Player0ExtraDeck.Num(),
+			Player1ExtraDeck.Num());
+		GameState->MatchCards.Empty();
+		return false;
+	}
+
+	// At this point both decks have passed legal-size and three-copy checks.
+	// Shuffle each seeded deck exactly once before StartMatch begins the opening draw.
+	if (!ShuffleSeededDeck(GameState, 0) || !ShuffleSeededDeck(GameState, 1))
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("TCG Deck: Authoritative startup shuffle failed; match startup aborted."));
+		GameState->MatchCards.Empty();
+		return false;
+	}
+
+	if (bDebugRunnerLogDebugSetup)
+	{
+		UE_LOG(LogTemp, Display,
+			TEXT("TCG Deck: Seeded legal element decks (max %d copies) Catalog=%d P0=%d P1=%d"),
+			ATCG_GameState::MaxCopiesPerCard,
+			GameState->DebugCardDefinitions.Num(),
+			Player0Deck.Num(),
+			Player1Deck.Num());
+	}
+	return true;
 }
 
 void UTCG_DebugScenarioRunner::RunDebugTurnFlow(ATCG_GameState* GameState)
@@ -88,16 +519,6 @@ void UTCG_DebugScenarioRunner::RunDebugTurnFlow(ATCG_GameState* GameState)
 		Card.StackId = FGuid::NewGuid();
 		Card.StackIndex = 0;
 		return Card.CardInstanceId;
-	};
-
-	auto CountBoardUnits = [GameState](int32 PlayerIndex)
-	{
-		TSet<FGuid> StackIds;
-		for (const FTCGCardInstance& Card : GameState->MatchCards)
-		{
-			if (Card.OwnerPlayerIndex == PlayerIndex && Card.Location == ETCGCardLocation::Board && Card.StackId.IsValid()) StackIds.Add(Card.StackId);
-		}
-		return StackIds.Num();
 	};
 
 	auto CountMaterialsUnderUnit = [GameState](const FGuid& TopCardId)
@@ -118,19 +539,6 @@ void UTCG_DebugScenarioRunner::RunDebugTurnFlow(ATCG_GameState* GameState)
 		}
 		return Count;
 	};
-
-	auto GetRoundLimitResult = [&CountBoardUnits]()
-	{
-		const int32 Player0UnitCount = CountBoardUnits(0);
-		const int32 Player1UnitCount = CountBoardUnits(1);
-		if (Player0UnitCount > Player1UnitCount) return ETCGMatchResult::Player0Wins;
-		if (Player1UnitCount > Player0UnitCount) return ETCGMatchResult::Player1Wins;
-		return ETCGMatchResult::Draw;
-	};
-
-
-
-
 
 	
     
@@ -2149,8 +2557,8 @@ return;
 			HostId,
 			ATCG_GameState::GetFieldZoneId(0, 0));
 
-		// Simulate the normal placement rule already using this zone this round.
-		// The later effect-based overlay should still be allowed.
+		// Mark the occupied Host lane as already used. The explicit material attachment
+		// remains legal, but the legacy play-on-Unit step must now be rejected.
 		GameState->Player0PlacementFieldZonesUsedThisRound.AddUnique(0);
 		const bool bZoneAlreadyUsedBeforeEffect = GameState->Player0PlacementFieldZonesUsedThisRound.Contains(0);
 
@@ -2172,14 +2580,13 @@ return;
 			&& EffectAfterMachine->StackId == MachineAfterPlay->StackId
 			&& EffectAfterMachine->StackIndex < MachineAfterPlay->StackIndex;
 
-		const bool bEarthPlayedOnHost =
+		const bool bLegacyUnitPlayRejected =
 			EarthHandAfterEffect
 			&& HostAfterEffect
-			&& EarthHandAfterEffect->Location == ETCGCardLocation::Board
+			&& EarthHandAfterEffect->Location == ETCGCardLocation::Hand
 			&& HostAfterEffect->Location == ETCGCardLocation::Board
-			&& EarthHandAfterEffect->StackId.IsValid()
-			&& EarthHandAfterEffect->StackId == HostAfterEffect->StackId
-			&& HostAfterEffect->StackIndex < EarthHandAfterEffect->StackIndex;
+			&& (!EarthHandAfterEffect->StackId.IsValid()
+				|| EarthHandAfterEffect->StackId != HostAfterEffect->StackId);
 
 		bool bDestroyedMachineStack = false;
 		if (MachineAfterPlay && MachineAfterPlay->StackId.IsValid())
@@ -2210,19 +2617,19 @@ return;
 			&& bZoneAlreadyUsedBeforeEffect
 			&& bPlayedMachine
 			&& bEffectAttachedToMachine
-			&& bEarthPlayedOnHost
+			&& bLegacyUnitPlayRejected
 			&& bDestroyedMachineStack
 			&& bMachineDestroyed
 			&& bEffectCardInGraveyard
 			&& bEarthRecovered;
 
 		UE_LOG(LogTemp, Warning,
-			TEXT("TCG Debug: MachineMaterialRecovery summary PlayedHost=%s ZoneAlreadyUsed=%s PlayedMachine=%s Attached=%s EarthPlayedOnHost=%s DestroyedStack=%s MachineGraveyard=%s EffectGraveyard=%s EarthRecovered=%s ExpectedAll=%s"),
+			TEXT("TCG Debug: MachineMaterialRecovery summary PlayedHost=%s ZoneAlreadyUsed=%s PlayedMachine=%s Attached=%s LegacyUnitPlayRejected=%s DestroyedStack=%s MachineGraveyard=%s EffectGraveyard=%s EarthRecovered=%s ExpectedAll=%s"),
 			bPlayedHost ? TEXT("true") : TEXT("false"),
 			bZoneAlreadyUsedBeforeEffect ? TEXT("true") : TEXT("false"),
 			bPlayedMachine ? TEXT("true") : TEXT("false"),
 			bEffectAttachedToMachine ? TEXT("true") : TEXT("false"),
-			bEarthPlayedOnHost ? TEXT("true") : TEXT("false"),
+			bLegacyUnitPlayRejected ? TEXT("true") : TEXT("false"),
 			bDestroyedMachineStack ? TEXT("true") : TEXT("false"),
 			bMachineDestroyed ? TEXT("true") : TEXT("false"),
 			bEffectCardInGraveyard ? TEXT("true") : TEXT("false"),
@@ -2320,43 +2727,19 @@ return;
 			GameState->DoesPlayerHaveAnyCardOnBoard(0) ? TEXT("true") : TEXT("false"),
 			GameState->DoesPlayerHaveAnyCardOnBoard(1) ? TEXT("true") : TEXT("false"),
 			GetTCGDebugRunnerMatchResultDebugName(ScenarioResult));
-		GameState->EndMatch(ScenarioResult);
+		// This one-shot debug scenario still closes itself when neither player's
+		// Ward is depleted. Never pass None to EndMatch, which would create a
+		// GameOver phase without a terminal match result.
+		GameState->EndMatch(
+			ScenarioResult == ETCGMatchResult::None
+				? ETCGMatchResult::Draw
+				: ScenarioResult);
 		return;
 	}
 
-	if (DebugRunnerScenario == ETCGDebugRunnerScenario::RoundLimitTiebreak)
+	if (DebugRunnerScenario == ETCGDebugRunnerScenario::EmptyZoneOnlyPlacement)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Round limit tiebreak scenario start Max=%d"), GameState->MaxRoundNumber);
-		GameState->MatchCards.Empty();
-		GameState->SetMatchResult(ETCGMatchResult::None);
-		GameState->SetPhase(ETCGMatchPhase::Battle);
-		GameState->RoundNumber = FMath::Max(1, GameState->MaxRoundNumber);
-		GameState->TurnNumber = GameState->RoundNumber;
-		AddDebugBoardUnit("Limit_P0_Field0", ETCGCardElement::Fire, 6, 0, 0);
-		AddDebugBoardUnit("Limit_P0_Field1", ETCGCardElement::Earth, 6, 0, 1);
-		AddDebugBoardUnit("Limit_P0_Field2", ETCGCardElement::Light, 6, 0, 2);
-		AddDebugBoardUnit("Limit_P1_Field0", ETCGCardElement::Dark, 1, 1, 0);
-		AddDebugBoardUnit("Limit_P1_Field1", ETCGCardElement::Water, 10, 1, 1);
-		AddDebugBoardUnit("Limit_P1_Field2", ETCGCardElement::Wind, 1, 1, 2);
-		const bool bResolved = GameState->ResolveBattlePhase();
-		ETCGMatchResult ScenarioResult = GameState->CheckLoseConditionAfterBattle();
-		if (ScenarioResult == ETCGMatchResult::None && GameState->RoundNumber >= FMath::Max(1, GameState->MaxRoundNumber))
-		{
-			ScenarioResult = GetRoundLimitResult();
-			UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Round limit reached R%d Max=%d P0Units=%d P1Units=%d Result=%s"), GameState->RoundNumber, GameState->MaxRoundNumber, CountBoardUnits(0), CountBoardUnits(1), GetTCGDebugRunnerMatchResultDebugName(ScenarioResult));
-		}
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Round limit tiebreak scenario summary Resolved=%s P0Board=%s P1Board=%s Result=%s"),
-			bResolved ? TEXT("true") : TEXT("false"),
-			GameState->DoesPlayerHaveAnyCardOnBoard(0) ? TEXT("true") : TEXT("false"),
-			GameState->DoesPlayerHaveAnyCardOnBoard(1) ? TEXT("true") : TEXT("false"),
-			GetTCGDebugRunnerMatchResultDebugName(ScenarioResult));
-		GameState->EndMatch(ScenarioResult);
-		return;
-	}
-
-	if (DebugRunnerScenario == ETCGDebugRunnerScenario::OverlayPlacement)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Overlay placement scenario start"));
+		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Empty-zone-only placement scenario start"));
 		GameState->MatchCards.Empty();
 		GameState->SetMatchResult(ETCGMatchResult::None);
 		GameState->SetPhase(ETCGMatchPhase::Placement);
@@ -2367,41 +2750,111 @@ return;
 		GameState->Player1PlacementFieldZonesUsedThisRound.Reset();
 		GameState->SetCurrentTurnPlayer(0);
 
-		AddDebugBoardUnit("Overlay_P0_Field0", ETCGCardElement::Fire, 1, 0, 0);
-		AddDebugBoardUnit("Overlay_P0_Field1", ETCGCardElement::Earth, 1, 0, 1);
-		AddDebugBoardUnit("Overlay_P0_Field2", ETCGCardElement::Fire, 1, 0, 2);
-		AddDebugBoardUnit("Overlay_P0_Field3", ETCGCardElement::Water, 1, 0, 3);
+		const FName OccupiedZoneId = ATCG_GameState::GetFieldZoneId(0, 0);
+		const FName EmptyZoneId = ATCG_GameState::GetFieldZoneId(0, 1);
+		const FGuid OccupyingCardId = AddDebugBoardUnit(
+			"EmptyZoneOnly_P0_OccupyingUnit",
+			ETCGCardElement::Fire,
+			1,
+			0,
+			0);
+		FTCGCardInstance* OccupyingCard = GameState->FindCardInstance(OccupyingCardId);
+		if (OccupyingCard)
+		{
+			OccupyingCard->Cost = 0;
+		}
+		const FGuid OriginalStackId = OccupyingCard ? OccupyingCard->StackId : FGuid();
 
-		FTCGCardInstance& FirstOverlayCard = GameState->AddCardInstance("Overlay_P0_First_Fire", ETCGCardElement::Fire, 2, 0, ETCGCardLocation::Hand);
-		const FName OverlayZoneId = ATCG_GameState::GetFieldZoneId(0, 2);
-		const bool bFirstOverlaySuccess = GameState->PlayerPlayCardToZone(0, FirstOverlayCard.CardInstanceId, OverlayZoneId);
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Overlay placement first attempt Field=2 Type=Overlay Success=%s Expected=true UsedZones=%d"), bFirstOverlaySuccess ? TEXT("true") : TEXT("false"), GameState->Player0PlacementFieldZonesUsedThisRound.Num());
+		FTCGCardInstance& NormalPlayCard = GameState->AddCardInstance(
+			"EmptyZoneOnly_P0_NormalPlay",
+			ETCGCardElement::Fire,
+			2,
+			0,
+			ETCGCardLocation::Hand,
+			1);
+		const FGuid NormalPlayCardId = NormalPlayCard.CardInstanceId;
+		const bool bNormalOccupiedZoneIllegal = !GameState->CanPlayerPlayCardToZone(
+			0,
+			NormalPlayCardId,
+			OccupiedZoneId);
+		const bool bNormalOccupiedZoneRejected = !GameState->PlayerPlayCardToZone(
+			0,
+			NormalPlayCardId,
+			OccupiedZoneId);
+		const FTCGCardInstance* NormalCardAfterRejection = GameState->FindCardInstance(NormalPlayCardId);
+		FGuid OccupiedStackAfterRejection;
+		const bool bNormalRejectionPreservedState =
+			NormalCardAfterRejection
+			&& NormalCardAfterRejection->Location == ETCGCardLocation::Hand
+			&& GameState->FindStackIdInZone(OccupiedZoneId, OccupiedStackAfterRejection)
+			&& OccupiedStackAfterRejection == OriginalStackId
+			&& !GameState->Player0PlacementFieldZonesUsedThisRound.Contains(0);
 
-		GameState->PlacementStepIndex = 2;
-		GameState->SetCurrentTurnPlayer(0);
+		FTCGCardInstance& EffectPlayCard = GameState->AddCardInstance(
+			"EmptyZoneOnly_P0_EffectPlay",
+			ETCGCardElement::Earth,
+			3,
+			0,
+			ETCGCardLocation::Hand,
+			2);
+		const FGuid EffectPlayCardId = EffectPlayCard.CardInstanceId;
+		const bool bEffectOccupiedZoneRejected = !GameState->PlayCardOnUnitByEffect(
+			EffectPlayCardId,
+			OccupyingCardId,
+			true,
+			true);
+		const FTCGCardInstance* EffectCardAfterRejection = GameState->FindCardInstance(EffectPlayCardId);
+		const bool bEffectRejectionPreservedState =
+			EffectCardAfterRejection
+			&& EffectCardAfterRejection->Location == ETCGCardLocation::Hand
+			&& (!EffectCardAfterRejection->StackId.IsValid()
+				|| EffectCardAfterRejection->StackId != OriginalStackId);
 
-		FTCGCardInstance& SecondOverlayCard = GameState->AddCardInstance("Overlay_P0_Second_Fire", ETCGCardElement::Fire, 2, 0, ETCGCardLocation::Hand);
-		const bool bSecondOverlaySuccess = GameState->PlayerPlayCardToZone(0, SecondOverlayCard.CardInstanceId, OverlayZoneId);
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Overlay placement same-zone retry Field=2 Type=Overlay Success=%s Expected=false UsedZones=%d"), bSecondOverlaySuccess ? TEXT("true") : TEXT("false"), GameState->Player0PlacementFieldZonesUsedThisRound.Num());
+		const bool bEmptyZoneLegal = GameState->CanPlayerPlayCardToZone(
+			0,
+			NormalPlayCardId,
+			EmptyZoneId);
+		const bool bEmptyZonePlaySucceeded = GameState->PlayerPlayCardToZone(
+			0,
+			NormalPlayCardId,
+			EmptyZoneId);
+		const FTCGCardInstance* NormalCardAfterEmptyZonePlay = GameState->FindCardInstance(NormalPlayCardId);
+		const bool bEmptyZoneCreatedIndependentUnit =
+			NormalCardAfterEmptyZonePlay
+			&& NormalCardAfterEmptyZonePlay->Location == ETCGCardLocation::Board
+			&& NormalCardAfterEmptyZonePlay->ZoneId == EmptyZoneId
+			&& NormalCardAfterEmptyZonePlay->StackId.IsValid()
+			&& NormalCardAfterEmptyZonePlay->StackId != OriginalStackId
+			&& GameState->Player0PlacementFieldZonesUsedThisRound.Contains(1);
 
-		GameState->PlacementStepIndex = 2;
-		GameState->SetCurrentTurnPlayer(0);
-
-		FTCGCardInstance& ThirdOverlayCard = GameState->AddCardInstance("Overlay_P0_Third_Earth", ETCGCardElement::Earth, 2, 0, ETCGCardLocation::Hand);
-		const FName DifferentOverlayZoneId = ATCG_GameState::GetFieldZoneId(0, 1);
-		const bool bDifferentZoneOverlaySuccess = GameState->PlayerPlayCardToZone(0, ThirdOverlayCard.CardInstanceId, DifferentOverlayZoneId);
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Overlay placement different-zone attempt Field=1 Type=Overlay Success=%s Expected=true UsedZones=%d"), bDifferentZoneOverlaySuccess ? TEXT("true") : TEXT("false"), GameState->Player0PlacementFieldZonesUsedThisRound.Num());
+		const bool bExpectedAll =
+			OccupyingCardId.IsValid()
+			&& OriginalStackId.IsValid()
+			&& bNormalOccupiedZoneIllegal
+			&& bNormalOccupiedZoneRejected
+			&& bNormalRejectionPreservedState
+			&& bEffectOccupiedZoneRejected
+			&& bEffectRejectionPreservedState
+			&& bEmptyZoneLegal
+			&& bEmptyZonePlaySucceeded
+			&& bEmptyZoneCreatedIndependentUnit;
+		UE_LOG(LogTemp, Warning,
+			TEXT("TCG Debug: Empty-zone-only placement summary NormalOccupiedIllegal=%s NormalOccupiedRejected=%s NormalStatePreserved=%s EffectOccupiedRejected=%s EffectStatePreserved=%s EmptyLegal=%s EmptyPlayed=%s IndependentUnit=%s ExpectedAll=%s"),
+			bNormalOccupiedZoneIllegal ? TEXT("true") : TEXT("false"),
+			bNormalOccupiedZoneRejected ? TEXT("true") : TEXT("false"),
+			bNormalRejectionPreservedState ? TEXT("true") : TEXT("false"),
+			bEffectOccupiedZoneRejected ? TEXT("true") : TEXT("false"),
+			bEffectRejectionPreservedState ? TEXT("true") : TEXT("false"),
+			bEmptyZoneLegal ? TEXT("true") : TEXT("false"),
+			bEmptyZonePlaySucceeded ? TEXT("true") : TEXT("false"),
+			bEmptyZoneCreatedIndependentUnit ? TEXT("true") : TEXT("false"),
+			bExpectedAll ? TEXT("true") : TEXT("false"));
 
 		GameState->EndMatch(ETCGMatchResult::Draw);
 		return;
 	}
 
-	const int32 Player0InitialDraw = GameState->DrawCards(0, GameState->InitialHandSize);
-	const int32 Player1InitialDraw = GameState->DrawCards(1, GameState->InitialHandSize);
-	if (bDebugRunnerLogRoundFlow)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Starting hand draw P0=%d P1=%d Target=%d"), Player0InitialDraw, Player1InitialDraw, GameState->InitialHandSize);
-	}
+	GameState->StartMatch();
 
 	while (!GameState->IsMatchOver())
 	{
@@ -2414,7 +2867,29 @@ return;
 			return;
 		}
 
-		if (bDebugRunnerLogRoundFlow) UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Round %d start"), GameState->RoundNumber);
+		const bool bOpeningRound = GameState->RoundNumber == 1;
+		const int32 DrawCountPerPlayer = bOpeningRound
+			? FMath::Max(0, GameState->InitialHandSize)
+			: 0;
+
+		GameState->SetPhase(ETCGMatchPhase::RoundStart);
+		GameState->SetCurrentTurnPlayer(INDEX_NONE);
+		const int32 Player0DrawnCount = bOpeningRound
+			? GameState->DrawCards(0, DrawCountPerPlayer, ETCGDrawPresentationReason::OpeningHand)
+			: 0;
+		const int32 Player1DrawnCount = bOpeningRound
+			? GameState->DrawCards(1, DrawCountPerPlayer, ETCGDrawPresentationReason::OpeningHand)
+			: 0;
+		if (bDebugRunnerLogRoundFlow)
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("TCG Debug: Round %d draw phase P0=%d P1=%d TargetEach=%d Opening=%s"),
+				GameState->RoundNumber,
+				Player0DrawnCount,
+				Player1DrawnCount,
+				DrawCountPerPlayer,
+				bOpeningRound ? TEXT("true") : TEXT("false"));
+		}
 
 		GameState->SetPhase(ETCGMatchPhase::Placement);
 		GameState->PlacementStepIndex = 0;
@@ -2434,7 +2909,10 @@ return;
 			}
 
 			const int32 PlayerIndex = GameState->GetPlacementStepPlayer();
-			const int32 DrawnCount = GameState->DrawCards(PlayerIndex, GameState->CardsDrawnPerPlacementStep);
+			GameState->DrawCards(
+				PlayerIndex,
+				FMath::Max(0, GameState->CardsDrawnPerPlayerAtRoundStart),
+				ETCGDrawPresentationReason::PlacementTurn);
 
 			bool bPlayed = false;
 			int32 PlayedFieldIndex = INDEX_NONE;
@@ -2449,8 +2927,7 @@ return;
 				{
 					if (!GameState->CanPlayerPlayCardToZone(PlayerIndex, HandCard.CardInstanceId, ZoneId)) continue;
 
-					FGuid ExistingStackId;
-					PlacementType = GameState->FindStackIdInZone(ZoneId, ExistingStackId) ? TEXT("Overlay") : TEXT("NewStack");
+					PlacementType = TEXT("EmptyZone");
 					bPlayed = GameState->PlayerPlayCardToZone(PlayerIndex, HandCard.CardInstanceId, ZoneId);
 					PlayedFieldIndex = FieldIndex;
 					break;
@@ -2461,7 +2938,7 @@ return;
 			{
 				if (bDebugRunnerLogPlacementFlow)
 				{
-					UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Placement R%d Step=%d P%d Draw=%d skipped no legal placement"), GameState->RoundNumber, GameState->PlacementStepIndex + 1, PlayerIndex, DrawnCount);
+					UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Placement R%d Step=%d P%d skipped no legal placement"), GameState->RoundNumber, GameState->PlacementStepIndex + 1, PlayerIndex);
 				}
 				GameState->AdvancePlacementStep();
 				continue;
@@ -2470,11 +2947,10 @@ return;
 			if (bDebugRunnerLogPlacementFlow)
 			{
 				const TArray<int32>& UsedZones = PlayerIndex == 0 ? GameState->Player0PlacementFieldZonesUsedThisRound : GameState->Player1PlacementFieldZonesUsedThisRound;
-				UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Placement R%d Step=%d P%d Draw=%d Field=%d Type=%s UsedZones=%d Success=true"),
+				UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Placement R%d Step=%d P%d Field=%d Type=%s UsedZones=%d Success=true"),
 					GameState->RoundNumber,
 					GameState->PlacementStepIndex,
 					PlayerIndex,
-					DrawnCount,
 					PlayedFieldIndex,
 					*PlacementType,
 					UsedZones.Num());
@@ -2504,15 +2980,6 @@ return;
 			if (bDebugRunnerLogRoundFlow) UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Battle phase started R%d"), GameState->RoundNumber);
 			const bool bResolved = GameState->ResolveBattlePhase();
 			ETCGMatchResult ResultAfterBattle = GameState->CheckLoseConditionAfterBattle();
-
-			if (ResultAfterBattle == ETCGMatchResult::None && GameState->RoundNumber >= FMath::Max(1, GameState->MaxRoundNumber))
-			{
-				ResultAfterBattle = GetRoundLimitResult();
-				if (bDebugRunnerLogRoundFlow)
-				{
-					UE_LOG(LogTemp, Warning, TEXT("TCG Debug: Round limit reached R%d Max=%d P0Units=%d P1Units=%d Result=%s"), GameState->RoundNumber, GameState->MaxRoundNumber, CountBoardUnits(0), CountBoardUnits(1), GetTCGDebugRunnerMatchResultDebugName(ResultAfterBattle));
-				}
-			}
 
 			if (bDebugRunnerLogRoundFlow)
 			{

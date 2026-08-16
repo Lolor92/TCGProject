@@ -22,7 +22,10 @@ enum class ETCGCardZoneType : uint8
 	Field UMETA(DisplayName = "Field"),
 
 	/** A designer-defined zone for game-specific layouts. */
-	Custom UMETA(DisplayName = "Custom")
+	Custom UMETA(DisplayName = "Custom"),
+
+	/** A private three-card reserve pile chosen during deck construction. */
+	ExtraDeck UMETA(DisplayName = "Extra Deck")
 };
 
 USTRUCT(BlueprintType)
@@ -42,7 +45,7 @@ struct TCGPROJECT_API FTCGCardZoneId
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TCG|Zone")
 	ETCGCardZoneType ZoneType = ETCGCardZoneType::Field;
 
-	/** Zero-based index within this zone type, such as field slot 0, 1, 2, 3. */
+	/** Zero-based index within this zone type, such as field slot 0 through 3 for a four-zone field. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TCG|Zone", meta = (ClampMin = "0"))
 	int32 ZoneIndex = 0;
 
